@@ -1,0 +1,9 @@
+ds41: 256 threads in 6 group(s): node 0 x42 node 1 x43 node 2 x43 node 3 x43 node 4 x43 node 5 x42
+ds41: 792 tensor ranges, 334.63 GB in 1.9 s (173.42 GB/s)
+ds41: deepseek41 | layers 40 E 5120 heads 64 x 512 (rope 64) q_lora 1280 o 8x1024 | experts 384 top6 ff 2304 | swa 128 topk 512 | engram 2 x 24 cols | vocab 129280 | 334.79 GB
+load 2.5 s, 256 threads
+serving on /tmp/ds41-demo-432866.sock: 8192 positions, vocab 129280
+serve: client connected
+serve: client gone after 1 requests, 0 tokens, 0.0 s busy, batches 0.0 s
+serve: client connected
+serve: client gone after 55 requests, 119 tokens, 1.2 s busy, batches 0.6 s

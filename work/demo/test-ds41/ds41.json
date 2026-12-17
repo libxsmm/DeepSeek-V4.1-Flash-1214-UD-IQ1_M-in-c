@@ -1,0 +1,18 @@
+{
+ "prompt": "Write a minimal TCP echo server in C for Linux on port 8080, one client at a time, echoing data until the client disconnects. Reply with only the code, no comments.",
+ "t_send": 1797480013.119929,
+ "events": [],
+ "timings": {
+  "cache_n": 0,
+  "prompt_n": 70,
+  "prompt_ms": 572.869,
+  "prompt_per_token_ms": 8.183842857142858,
+  "prompt_per_second": 122.19198455493314,
+  "predicted_n": 48,
+  "predicted_ms": 644.716,
+  "predicted_per_token_ms": 13.71736170212766,
+  "predicted_per_second": 72.90031579796376
+ },
+ "finish_reason": "length",
+ "wall_s": 1.245
+}

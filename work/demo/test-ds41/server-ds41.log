@@ -1,0 +1,19 @@
+0.00.001.381 I srv  llama_server: initializing ...
+0.00.003.858 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.009.429 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.091.480 I srv    load_model: loading model '/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf'
+0.00.397.193 I cmn          init: llama threadpool init, n_threads = 4
+0.00.438.199 I srv    load_model: initializing, n_slots = 1, n_ctx_slot = 8192, kv_unified = 'false'
+0.00.438.302 W srv          init: --cache-idle-slots requires --cache-ram, disabling
+0.00.453.805 W srv          init: chat template supports preserving reasoning, it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)
+0.00.453.940 I srv  server_run_i: model loaded
+0.00.455.352 I srv  server_on_li: listening on http://127.0.0.1:18091
+0.01.496.908 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.01.497.124 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+0.02.714.769 I slot print_timing: id  0 | task 0 | prompt eval time =     572.87 ms /    70 tokens (    8.18 ms per token,   122.19 tokens per second)
+0.02.714.786 I slot print_timing: id  0 | task 0 |        eval time =     644.72 ms /    48 tokens (   13.72 ms per token,    72.90 tokens per second)
+0.02.714.787 I slot print_timing: id  0 | task 0 |       total time =    1217.59 ms /   118 tokens
+0.02.714.793 I slot print_timing: id  0 | task 0 |    graphs reused =          0
+0.02.714.794 I slot print_timing: id  0 | task 0 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.02.714.834 I slot      release: id  0 | task 0 | stop processing: n_tokens = 117, truncated = 0
+0.02.735.957 I srv    operator(): operator(): cleaning up before exit...

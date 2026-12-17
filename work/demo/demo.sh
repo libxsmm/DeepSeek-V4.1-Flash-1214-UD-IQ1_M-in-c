@@ -8,6 +8,8 @@
 # Run on the node: srun --jobid=JOB --overlap -n1 work/demo/demo.sh   (STEPS=... subset)
 set -uo pipefail
 export TMPDIR=/tmp
+# thinking off: llama-server maps reasoning_effort "none" to effort 75, enable_thinking false gives the chat-mode prompt
+export CHAT_KWARGS=${CHAT_KWARGS:-{\"enable_thinking\": false}}
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
 ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c
 D=$ROOT/work/demo
