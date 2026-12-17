@@ -13,7 +13,7 @@ export CHAT_KWARGS=${CHAT_KWARGS:-{\"enable_thinking\": false}}
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
 ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c
 D=$ROOT/work/demo
-LL=/data/nfs_home/egeorgan/kimi3_server/llama.cpp-dsv41/build-gnr/bin
+LL=${LL:-/data/nfs_home/egeorgan/kimi3_server/llama.cpp-dsv41/build-gnr/bin}
 M=/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF
 MODEL=$M/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf
 DRAFT=$M/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf
