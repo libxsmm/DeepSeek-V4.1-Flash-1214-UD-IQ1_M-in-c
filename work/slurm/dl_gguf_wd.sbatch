@@ -4,12 +4,12 @@
 #SBATCH -N 1
 #SBATCH -c 16
 #SBATCH -t 24:00:00
-#SBATCH -o /data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c/work/logs/%x-%j.out
+#SBATCH -o /data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c/work/logs/%x-%j.out
 # Download one unsloth/DeepSeek-V4.1-Flash-1214-GGUF quant (plus the DSpark drafters and READMEs)
 # to /scratch. Resumable; a watchdog restarts `hf download` when it has written nothing for
 # 15 minutes (xet transfers can hang).
 set -uo pipefail
-QUANT=${QUANT:-UD-Q2_K_XL}
+QUANT=${QUANT:-UD-IQ1_M}
 DEST=${DEST:-/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF}
 mkdir -p "$DEST"
 export HF_XET_HIGH_PERFORMANCE=1

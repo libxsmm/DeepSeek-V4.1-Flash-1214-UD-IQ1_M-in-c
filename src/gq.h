@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* gq.h - GEMV kernels for the ggml weight formats of unsloth's DeepSeek-V4.1-Flash-1214
- * UD-Q2_K_XL (from the Inkling-2-Small / Kimi K3 engines; IQ2_XXS, IQ2_S, IQ3_S, MXFP4 new).
+ * UD-IQ1_M (from the UD-Q2_K_XL engine; IQ1_S, Q5_K GEMV and IQ4_NL rows new).
  *
  *   F32 / BF16  router, hyper-connection mixes / compressor, indexer projections
- *   Q8_0        attention, shared expert (layers 0-26), token embedding, DSpark trunk
- *   Q6_K        attention, shared expert (layers 27-39), lm_head, engram kv projection
- *   Q5_K        engram table (row lookup only)
- *   IQ2_XS / IQ2_XXS / IQ2_S / IQ3_XXS   expert gate, up (and some down)
- *   IQ3_XXS / IQ3_S / MXFP4               expert down; MXFP4 all DSpark experts
+ *   Q8_0        shared expert (layers 0-26), token embedding, DSpark trunk
+ *   Q6_K        attention, lm_head, engram kv projection
+ *   Q5_K        shared expert (layers 27-39)
+ *   IQ4_NL      engram table (row lookup only)
+ *   IQ1_S / IQ2_XXS / IQ2_XS              expert gate, up
+ *   IQ1_S / IQ2_XXS / IQ2_S / IQ2_XS      expert down
+ *   IQ3_XXS / IQ3_S / IQ4_XS / MXFP4      other quants; MXFP4 all DSpark experts
  *
  * Every *_rows kernel forms each weight exactly as ggml's dequantize_row_* does and uses
  * ONE accumulation scheme: element i goes to lane i%16 of accumulator (i/16)%4, then a
@@ -21,7 +23,8 @@
 
 /* ggml type ids, as stored in GGUF tensor infos */
 enum { DS_F32 = 0, DS_F16 = 1, DS_Q8_0 = 8, DS_Q5_K = 13, DS_Q6_K = 14, DS_IQ2_XXS = 16, DS_IQ2_XS = 17,
-       DS_IQ3_XXS = 18, DS_IQ3_S = 21, DS_IQ2_S = 22, DS_IQ4_XS = 23, DS_BF16 = 30, DS_MXFP4 = 39 };
+       DS_IQ3_XXS = 18, DS_IQ1_S = 19, DS_IQ4_NL = 20, DS_IQ3_S = 21, DS_IQ2_S = 22, DS_IQ4_XS = 23,
+       DS_BF16 = 30, DS_MXFP4 = 39 };
 
 #define DS_QK 256
 
@@ -41,6 +44,8 @@ static inline size_t ds_row_bytes(int t, int64_t in)
     case DS_IQ3_XXS: return in % DS_QK ? 0 : (size_t)in / DS_QK * 98;
     case DS_IQ3_S:   return in % DS_QK ? 0 : (size_t)in / DS_QK * 110;
     case DS_IQ4_XS:  return in % DS_QK ? 0 : (size_t)in / DS_QK * 136;
+    case DS_IQ1_S:   return in % DS_QK ? 0 : (size_t)in / DS_QK * 50;
+    case DS_IQ4_NL:  return in % 32 ? 0 : (size_t)in / 32 * 18;
     case DS_MXFP4:   return in % 32 ? 0 : (size_t)in / 32 * 17;
     default:         return 0;
     }

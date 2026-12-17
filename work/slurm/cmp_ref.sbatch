@@ -4,13 +4,13 @@
 #SBATCH -N 1
 #SBATCH --exclusive
 #SBATCH -t 04:00:00
-#SBATCH -o /data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c/work/logs/%x-%j.out
+#SBATCH -o /data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c/work/logs/%x-%j.out
 # Real model: llama.cpp reference logits + greedy tokens, then the engine on the same ids, on one
 # socket (128 cores, its 3 SNC nodes: one thread group each). Exact fp32 and int8 activations.
 set -uo pipefail
-ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c
+ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c
 LL=/data/nfs_home/egeorgan/kimi3_server/llama.cpp-dsv41/build-gnr/bin
-MODEL=/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf
+MODEL=/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf
 export PATH=/data/nfs_home/egeorgan/bitnet/BitNet/miniforge3/bin:$PATH
 OUT=$ROOT/work/runs/cmp-$SLURM_JOB_ID
 mkdir -p "$OUT"

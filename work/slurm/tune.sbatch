@@ -4,15 +4,15 @@
 #SBATCH -N 1
 #SBATCH --exclusive
 #SBATCH -t 06:00:00
-#SBATCH -o /data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c/work/logs/%x-%j.out
+#SBATCH -o /data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c/work/logs/%x-%j.out
 # One allocation for everything (the node is shared with CI): llama.cpp reference, engine
 # correctness, decode profile on 1 and 2 sockets (gcc and icx + Intel OpenMP), sync-off, group
 # layout, prefetch sweep, kernel roofs, DSpark. STEPS selects a subset.
 set -uo pipefail
-ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c
+ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c
 LL=/data/nfs_home/egeorgan/kimi3_server/llama.cpp-dsv41/build-gnr/bin
 M=/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF
-MODEL=$M/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf
+MODEL=$M/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf
 DRAFT=${DRAFT:-$M/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf}
 export PATH=/data/nfs_home/egeorgan/bitnet/BitNet/miniforge3/bin:$PATH
 OUT=$ROOT/work/runs/tune-$SLURM_JOB_ID

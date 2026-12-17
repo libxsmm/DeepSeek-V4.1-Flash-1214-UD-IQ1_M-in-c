@@ -4,13 +4,13 @@
 #SBATCH -N 1
 #SBATCH --exclusive
 #SBATCH -t 02:00:00
-#SBATCH -o /data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c/work/logs/%x-%j.out
+#SBATCH -o /data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c/work/logs/%x-%j.out
 # One socket (128 cores, 3 SNC groups): plain greedy decode vs DSpark speculative decode with the
 # official 1214 drafter; the token streams must be identical; acceptance and ms/token per n.
 set -uo pipefail
-ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c
+ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c
 M=/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF
-MODEL=$M/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf
+MODEL=$M/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf
 DRAFT=${DRAFT:-$M/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf}
 cd "$ROOT"
 OUT=$ROOT/work/runs/spec-$SLURM_JOB_ID

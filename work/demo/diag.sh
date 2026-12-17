@@ -2,9 +2,9 @@
 # what llama-server renders and returns for the demo prompt (engine backend, short generation)
 set -uo pipefail
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
-ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c
+ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c
 LL=${LL:-/data/nfs_home/egeorgan/kimi3_server/llama.cpp-dsv41/build-gnr/bin}
-MODEL=/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf
+MODEL=/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf
 SOCK=/tmp/ds41-diag.sock; PORT=18092; rm -f $SOCK
 OMP_NUM_THREADS=256 OMP_PROC_BIND=close OMP_PLACES=cores $ROOT/work/snap-demo/bin/ds41 $MODEL --serve $SOCK --serve-ctx 4096 > /tmp/ds41-diag-engine.log 2>&1 &
 E=$!

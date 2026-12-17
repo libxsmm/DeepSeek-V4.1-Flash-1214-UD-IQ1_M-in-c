@@ -3,8 +3,8 @@
 # builds the working tree into work/snap-dev, then runs each config "label threads [ENV=V ...]"
 # (configs separated by ';') on the 29-token prompt with the profiler.
 set -uo pipefail
-ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c
-MODEL=/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf
+ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c
+MODEL=/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf
 S=$ROOT/work/snap-dev
 mkdir -p "$S" "$ROOT/work/runs/dev"
 rsync -a --delete "$ROOT/src" "$ROOT/third_party" "$ROOT/Makefile" "$S/"

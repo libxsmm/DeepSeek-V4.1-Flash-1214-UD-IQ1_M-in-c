@@ -4,12 +4,12 @@
 #SBATCH -N 1
 #SBATCH -c 64
 #SBATCH -t 01:00:00
-#SBATCH -o /data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c/work/logs/%x-%j.out
+#SBATCH -o /data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c/work/logs/%x-%j.out
 # CPU build of ggml-org/llama.cpp master (deepseek41 arch + DSpark, with the remote-backend patch)
 # on the GNR node, plus tools/llref/dsv41_logits. Native ISA (AVX-512, VNNI, BF16, AMX).
 set -euo pipefail
 export PATH=/data/nfs_home/egeorgan/bitnet/BitNet/miniforge3/bin:$PATH
-ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c
+ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c
 SRC=${SRC:-/data/nfs_home/egeorgan/kimi3_server/llama.cpp-dsv41}
 B=${B:-build-gnr}
 cd "$SRC"

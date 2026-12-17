@@ -1,5 +1,5 @@
 #!/bin/bash
-# Side-by-side code-prompt demo on 2S GNR (the Inkling-2-Small demo setup): same GGUF (UD-Q2_K_XL),
+# Side-by-side code-prompt demo on 2S GNR (the Inkling-2-Small demo setup): same GGUF (UD-IQ1_M),
 # same prompt, greedy, reasoning effort "none", every streamed text delta timestamped.
 #   native     llama.cpp llama-server on all 256 cores (memory interleaved, --numa distribute)
 #   native_ds  the same + llama.cpp's DSpark speculator (dspark Q8_0 drafter, 3 draft tokens)
@@ -11,11 +11,11 @@ export TMPDIR=/tmp
 # thinking off: llama-server maps reasoning_effort "none" to effort 75, enable_thinking false gives the chat-mode prompt
 export CHAT_KWARGS=${CHAT_KWARGS:-{\"enable_thinking\": false}}
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
-ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c
+ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c
 D=$ROOT/work/demo
 LL=${LL:-/data/nfs_home/egeorgan/kimi3_server/llama.cpp-dsv41/build-gnr/bin}
 M=/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF
-MODEL=$M/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf
+MODEL=$M/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf
 DRAFT=$M/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf
 PY=/data/nfs_home/egeorgan/bitnet/BitNet/miniforge3/bin/python3
 PROMPT=${PROMPT:-$D/prompt_echo.txt}; NTOK=${NTOK:-512}; PORT=18091; CTX=8192
@@ -89,7 +89,7 @@ print(out)" 2>&1)
     echo "$a: compiles ($(grep -c warning cc_$a.txt || true) warnings), echo test: $r"; kill $P 2>/dev/null; wait $P 2>/dev/null; sleep 1
 done
 echo "=== render"
-B="DeepSeek-V4.1-Flash-1214 (384-expert MoE + engram), 2-bit GGUF unsloth UD-Q2_K_XL, same file on both  |  2x Xeon 6980P, 256 threads each  |  greedy"
+B="DeepSeek-V4.1-Flash-1214 (384-expert MoE + engram), 1-bit GGUF unsloth UD-IQ1_M, same file on both  |  2x Xeon 6980P, 256 threads each  |  greedy"
 [[ -f native_ds.json && -f ds41_ds.json ]] && $PY $D/render_gif.py native_ds.json ds41_ds.json native_ds_vs_ds41_ds.gif \
     --left-title "llama.cpp + DSpark (3 draft tokens)" --right-title "DeepSeek-V4.1-Flash in C + DSpark (up to 3 draft tokens)" \
     --banner "$B" --idle-fps 1 2>&1 | tail -1

@@ -27,6 +27,8 @@ static void fill(int t, unsigned char *p, int rows, int in)
     case DS_IQ2_XXS: bb = 66; nd = 1; break;
     case DS_IQ2_S: bb = 82; nd = 1; break;
     case DS_IQ3_S: bb = 110; nd = 1; break;
+    case DS_IQ1_S: bb = 50; nd = 1; break;
+    case DS_IQ4_NL: bb = 18; nd = 1; break;
     case DS_MXFP4:   /* E8M0 scales 2^-10 .. 2^-3 */
         for (size_t b = 0; b < rb * rows / 17; b++) p[b * 17] = (unsigned char)(118 + rnd() % 8);
         return;
@@ -49,8 +51,8 @@ static void fill(int t, unsigned char *p, int rows, int in)
 
 int main(void)
 {
-    const int types[] = { DS_F32, DS_BF16, DS_Q8_0, DS_Q6_K, DS_IQ2_XS, DS_IQ3_XXS, DS_IQ4_XS,
-                          DS_IQ2_XXS, DS_IQ2_S, DS_IQ3_S, DS_MXFP4 };
+    const int types[] = { DS_F32, DS_BF16, DS_Q8_0, DS_Q5_K, DS_Q6_K, DS_IQ1_S, DS_IQ2_XS, DS_IQ3_XXS, DS_IQ4_XS,
+                          DS_IQ2_XXS, DS_IQ2_S, DS_IQ3_S, DS_MXFP4, DS_IQ4_NL };
     const int ins[] = { 256, 2304, 4608 };
     const int rows = 37;
     int fails = 0;

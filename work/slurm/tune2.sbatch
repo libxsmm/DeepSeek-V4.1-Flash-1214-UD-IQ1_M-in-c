@@ -4,15 +4,15 @@
 #SBATCH -N 1
 #SBATCH --exclusive
 #SBATCH -t 06:00:00
-#SBATCH -o /data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c/work/logs/%x-%j.out
+#SBATCH -o /data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c/work/logs/%x-%j.out
 # Engine decode tuning on GNR (2 sockets = 6 SNC groups, and 1 socket), built from a snapshot of
 # the committed tree (edits during the queue wait cannot break the build). Accuracy rows: every
 # position of the 29-token prompt (work/runs/long) for comparison with the float64 spec. At the
 # end the allocation is held while work/HOLD exists, for srun --overlap --jobid follow-ups.
 set -uo pipefail
-ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-in-c
+ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c
 M=/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF
-MODEL=$M/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf
+MODEL=$M/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf
 DRAFT=$M/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf
 export PATH=/data/nfs_home/egeorgan/bitnet/BitNet/miniforge3/bin:$PATH
 OUT=$ROOT/work/runs/tune-$SLURM_JOB_ID

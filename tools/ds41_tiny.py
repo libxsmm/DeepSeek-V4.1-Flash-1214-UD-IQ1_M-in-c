@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Write a tiny DeepSeek-V4.1 (arch "deepseek41") GGUF with random weights and the real tensor graph.
 
-Every tensor has the name and ggml type family it has in unsloth's UD-Q2_K_XL: Q8_0 / Q6_K trunk,
-IQ2_XS / IQ2_XXS / IQ2_S / IQ3_XXS gate+up, IQ2_XXS / IQ3_XXS / IQ3_S / MXFP4 down, Q8_0 embedding,
-Q6_K lm_head and engram projection, Q5_K engram table, BF16 compressor / indexer, F32 small tensors.
+Every tensor has the name and ggml type family it has in unsloth's UD-IQ1_M: Q6_K attention,
+Q8_0 / Q5_K shared expert, IQ1_S / IQ2_XXS / IQ2_XS gate+up, IQ1_S / IQ2_XXS / IQ2_S / IQ2_XS down,
+Q8_0 embedding, Q6_K lm_head and engram projection, IQ4_NL engram table, BF16 compressor / indexer,
+F32 small tensors.
 The structure is kept: hyper-connections, window + compressed (ratio 2 and 1) attention with
 kv / index source layers and a candidate source, engram layers, grouped low-rank output.
 
@@ -37,6 +38,8 @@ QINFO = {
     Q.IQ2_S: (82, 256, (0,)),
     Q.IQ3_XXS: (98, 256, (0,)),
     Q.IQ3_S: (110, 256, (0,)),
+    Q.IQ1_S: (50, 256, (0,)),
+    Q.IQ4_NL: (18, 32, (0,)),
 }
 
 CFG = dict(
@@ -47,11 +50,10 @@ CFG = dict(
     engram_vocab=1000, cvocab=400, hc=4, sinkhorn=20, hc_eps=1e-6, eps=1e-20, clamp=0.8,
     rope_base=10000.0, comp_rope_base=160000.0, yarn_factor=16.0, yarn_orig=4096, wscale=1.5,
     dspark_targets=[9, 10, 11],
-    # (gate/up type, down type) per layer: every expert format of the real quant
-    experts=[(Q.IQ2_XS, Q.MXFP4), (Q.IQ2_XS, Q.IQ2_XXS), (Q.IQ2_XXS, Q.IQ2_XXS), (Q.IQ2_XXS, Q.IQ3_XXS),
-             (Q.IQ2_XXS, Q.MXFP4), (Q.IQ2_S, Q.IQ3_XXS), (Q.IQ2_S, Q.IQ3_S), (Q.IQ2_S, Q.IQ3_S),
-             (Q.IQ3_XXS, Q.IQ3_XXS), (Q.IQ3_XXS, Q.IQ3_S), (Q.IQ3_XXS, Q.MXFP4), (Q.IQ3_XXS, Q.IQ3_XXS)],
-    q6k_from=8,   # trunk Q8_0 below this layer, Q6_K from it (layers 0-26 / 27-39 in the real quant)
+    # (gate/up type, down type) per layer: every expert format pair of the real quant, in its order
+    experts=[(Q.IQ1_S, Q.IQ1_S)] * 2 + [(Q.IQ1_S, Q.IQ2_XXS)] * 3 + [(Q.IQ2_XXS, Q.IQ2_S)] * 3 +
+            [(Q.IQ2_XXS, Q.IQ2_XS)] * 3 + [(Q.IQ2_XS, Q.IQ2_XS)],
+    q5k_from=8,   # shared expert Q8_0 below this layer, Q5_K from it (layers 0-26 / 27-39 in the real quant)
 )
 
 
@@ -233,10 +235,11 @@ def main():
     t.q("token_embd.weight", [E, nv], Q.Q8_0, 1.0)
     t.q("output.weight", [E, nv], Q.Q6_K, 2.0 * s_in)
     t.f32("output_norm.weight", [E], norm(E))
-    t.q("per_layer_token_embd.weight", [PD, nrows], Q.Q5_K, 1.0)
+    t.q("per_layer_token_embd.weight", [PD, nrows], Q.IQ4_NL, 1.0)
     for il in range(L):
         b = f"blk.{il}."
-        tq = Q.Q6_K if il >= c["q6k_from"] else Q.Q8_0
+        tq = Q.Q6_K
+        sq = Q.Q5_K if il >= c["q5k_from"] else Q.Q8_0
         r = c["compress"][il]
         t.f32(b + "attn_norm.weight", [E], norm(E))
         t.f32(b + "attn_sinks.weight", [H], rng.standard_normal(H))
@@ -273,9 +276,9 @@ def main():
         t.q(b + "ffn_gate_exps.weight", [E, F, NE], tgu, 2.0 * s_in)
         t.q(b + "ffn_up_exps.weight", [E, F, NE], tgu, 2.0 * s_in)
         t.q(b + "ffn_down_exps.weight", [F, E, NE], tdn, 1.0 / math.sqrt(F))
-        t.q(b + "ffn_gate_shexp.weight", [E, F], tq, 2.0 * s_in)
-        t.q(b + "ffn_up_shexp.weight", [E, F], tq, 2.0 * s_in)
-        t.q(b + "ffn_down_shexp.weight", [F, E], tq, 1.0 / math.sqrt(F))
+        t.q(b + "ffn_gate_shexp.weight", [E, F], sq, 2.0 * s_in)
+        t.q(b + "ffn_up_shexp.weight", [E, F], sq, 2.0 * s_in)
+        t.q(b + "ffn_down_shexp.weight", [F, E], sq, 1.0 / math.sqrt(F))
 
     w.write_header_to_file()
     w.write_kv_data_to_file()
