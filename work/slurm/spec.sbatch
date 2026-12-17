@@ -18,6 +18,7 @@ mkdir -p "$OUT"
 hostname; cat /sys/kernel/mm/transparent_hugepage/enabled; sysctl kernel.numa_balancing
 make -j64 BUILD=build-gnr BIN=bin-gnr bin-gnr/ds41 2>&1 | grep -E " error" || true
 IDS=${IDS:-$(paste -sd, $(ls work/runs/cmp-*/ref.ids | tail -1))}
+[[ -n "$IDS" ]] || { echo "no prompt ids"; exit 1; }
 GEN=${GEN:-128}
 run() {   # label env...
     local lab=$1; shift

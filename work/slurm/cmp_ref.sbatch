@@ -21,7 +21,8 @@ PROMPT=${PROMPT:-The capital of France is}
 GEN=${GEN:-16}
 if [[ -z "${REFDIR:-}" ]]; then
     echo "== llama.cpp reference (whole node, interleaved)"
-    /usr/bin/time -v numactl --interleave=all $LL/dsv41_logits "$MODEL" "$OUT/ref" --prompt "$PROMPT" --gen $GEN --threads 128 \
+    # DS_LL_NO_REPACK: the CPU repack buffers leave a DSV4 graph node without a backend (GGML_ASSERT cur_backend_id)
+    DS_LL_NO_REPACK=1 /usr/bin/time -v numactl --interleave=all $LL/dsv41_logits "$MODEL" "$OUT/ref" --prompt "$PROMPT" --gen $GEN --threads 128 \
         2>"$OUT/ref.err" | tee "$OUT/ref.txt"
     grep -E "Maximum resident|Elapsed" "$OUT/ref.err" || true
     REF=$OUT/ref
@@ -29,6 +30,7 @@ else
     REF=$REFDIR/ref
 fi
 IDS=$(paste -sd, "$REF.ids")
+[[ -n "$IDS" && -f $REF.f32 ]] || { echo "no llama.cpp reference"; exit 1; }
 run() {   # label env...
     local lab=$1; shift
     echo "== engine $lab ($*), ids $IDS"

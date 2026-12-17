@@ -3,10 +3,12 @@
  *
  *   ds41 MODEL.gguf --ids 1,2,3 [--gen N] [--ctx N] [--all OUT] [--logits OUT] [--taps OUT]
  *                   [--dspark DRAFT.gguf [--dspark-n N]]
+ *   ds41 MODEL.gguf --serve SOCKET [--serve-ctx N] [--dspark DRAFT.gguf [--dspark-n N]]
  *
  * --all OUT     OUT.all.f32: logits of every prompt position [n_prompt][n_vocab]
  * --logits OUT  OUT.f32: logits after the prompt; OUT.f32.<s>: after greedy step s
  * --taps OUT    OUT.taps.f32: DSpark target features of every prompt position [n][ntarget][E]
+ * --serve       compute backend for llama-server (LLAMA_REMOTE_BACKEND=SOCKET), see serve.c
  * --dspark      speculative greedy decode with the DSpark drafter, N drafts per verify sweep
  * DS_PROF=1     per-phase decode profile; DS_Q8=0 exact fp32 activations (default int8 on VNNI)
  * DS_PREFILL_T  prompt tokens per sweep (1..DS_MAXT); DS_BENCH_T=1 sweep cost by T */
@@ -65,8 +67,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: %s MODEL.gguf --ids 1,2,3 [--gen N] [--ctx N] [--all OUT] [--logits OUT] [--taps OUT]\n", argv[0]);
         return 2;
     }
-    const char *path = argv[1], *ids = NULL, *all = NULL, *lgo = NULL, *tpo = NULL, *dsp = NULL;
-    int gen = 8, ctx = 4096, dsp_n = 3;
+    const char *path = argv[1], *ids = NULL, *all = NULL, *lgo = NULL, *tpo = NULL, *dsp = NULL, *serve = NULL;
+    int gen = 8, ctx = 4096, dsp_n = 3, serve_ctx = 16384;
     for (int i = 2; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--ids")) ids = argv[i + 1];
         else if (!strcmp(argv[i], "--gen")) gen = atoi(argv[i + 1]);
@@ -75,15 +77,30 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--logits")) lgo = argv[i + 1];
         else if (!strcmp(argv[i], "--taps")) tpo = argv[i + 1];
         else if (!strcmp(argv[i], "--dspark")) dsp = argv[i + 1];
+        else if (!strcmp(argv[i], "--serve")) serve = argv[i + 1];
+        else if (!strcmp(argv[i], "--serve-ctx")) serve_ctx = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--dspark-n")) dsp_n = atoi(argv[i + 1]);
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
-    if (!ids) { fprintf(stderr, "--ids is required\n"); return 2; }
+    if (serve) {
+        DsModel m;
+        const double t0 = ds_now();
+        if (ds_model_load(&m, path)) return 1;
+        printf("load %.1f s, %d threads\n", ds_now() - t0, omp_get_max_threads());
+        /* full-context window slack: a rewind may reach back to any position */
+        DsState *s = ds_state_new_slack(&m, serve_ctx, serve_ctx);
+        if (!s) return 1;
+        DsDraft *dr = dsp ? ds_draft_open(&m, dsp, serve_ctx) : NULL;
+        if (dsp && !dr) return 1;
+        return ds_serve(&m, s, serve, dr, dsp_n);
+    }
+    if (!ids) { fprintf(stderr, "--ids or --serve is required\n"); return 2; }
     int np = 0, *tok = (int *)malloc(sizeof(int) * (strlen(ids) + 1));
     for (const char *p = ids; *p;) {
         tok[np++] = (int)strtol(p, (char **)&p, 10);
         if (*p == ',') p++;
     }
+    if (np < 1) { fprintf(stderr, "--ids: no token ids\n"); return 2; }
     ds_prof_on = getenv("DS_PROF") && atoi(getenv("DS_PROF")) > 0;
 
     DsModel m;

@@ -15,7 +15,7 @@ CFLAGS  ?= -O3 $(ARCH) -fopenmp -ffp-contract=off -std=gnu11 -Wall -Wextra -Wno-
 CPPFLAGS += -Isrc -Ithird_party
 LDLIBS  += -fopenmp -lnuma -lm
 
-SRC  := src/gq.c src/gguf.c src/team.c src/load.c src/forward.c src/dspark.c
+SRC  := src/gq.c src/gguf.c src/team.c src/load.c src/forward.c src/dspark.c src/serve.c
 OBJ  := $(SRC:src/%.c=$(BUILD)/%.o)
 
 all: $(BIN)/ds41
@@ -66,6 +66,9 @@ test: $(BIN)/test_gq $(BIN)/ds41 $(TINY) $(DRAFT)
 	for Q in 0 1; do OMP_NUM_THREADS=6 DS_GROUPS=2 DS_Q8=$$Q $(BIN)/ds41 $(TINY) --ids $(IDS) --gen 40 | grep "^greedy" > $(BUILD)/plain$$Q.txt; \
 	  OMP_NUM_THREADS=6 DS_GROUPS=2 DS_Q8=$$Q $(BIN)/ds41 $(TINY) --ids $(IDS) --gen 40 --dspark $(DRAFT) --dspark-n 3 | grep "^greedy" > $(BUILD)/spec$$Q.txt; \
 	  cmp $(BUILD)/plain$$Q.txt $(BUILD)/spec$$Q.txt || exit 1; done && echo "DSpark speculative decode (exact, int8): tokens identical to plain greedy"
+	for D in "" "--dspark $(DRAFT)"; do S=/tmp/ds41_test_$$$$.sock; rm -f $$S; \
+	  DS_SERVE_ONCE=1 OMP_NUM_THREADS=6 DS_GROUPS=2 $(BIN)/ds41 $(TINY) --serve $$S --serve-ctx 256 $$D > $(BUILD)/serve.log 2>&1 & \
+	  while [ ! -S $$S ]; do :; done; $(PYTHON) tools/serve_check.py $$S --ids $(IDS) --gen 30 --back 25 | tail -1 || exit 1; wait; done
 	@echo "make test: OK"
 
 clean:

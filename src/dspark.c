@@ -29,7 +29,8 @@ DsDraft *ds_draft_open(const DsModel *t, const char *path, int ctx)
 {
     DsDraft *d = (DsDraft *)calloc(1, sizeof *d);
     if (!d || ds_draft_load(&d->m, t, path)) return NULL;
-    if (!(d->s = ds_state_new(&d->m, ctx + DS_MAXT))) return NULL;
+    /* full-context window slack: the injected rows of every committed position stay (free rewinds) */
+    if (!(d->s = ds_state_new_slack(&d->m, ctx + DS_MAXT, ctx))) return NULL;
     d->rows = (float *)ds_alloc_node(sizeof(float) * (size_t)DS_MAXT * d->m.nv, -1);
     d->bias = (float *)ds_alloc_node(sizeof(float) * (size_t)d->m.nv, -1);
     return d->rows && d->bias ? d : NULL;

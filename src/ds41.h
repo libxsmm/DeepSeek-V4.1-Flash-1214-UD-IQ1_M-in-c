@@ -111,6 +111,10 @@ int ds_forward_n(const DsModel *m, DsState *s, const int *tok, int T, float *con
 int ds_forward_block(const DsModel *d, DsState *s, int pos, const int *tok, int T, float *const *lrow);
 /* DSpark context: target features taps [n][ntarget][E] of committed positions pos0 .. pos0 + n - 1 */
 int ds_draft_inject(const DsModel *d, DsState *s, const float *taps, int n, int pos0);
+/* compute backend for llama.cpp's remote-backend patch on a UNIX socket (serve.c); with a DSpark
+ * draft (or NULL), single-token decodes draft spec_n tokens and verify them in one sweep */
+struct DsDraft;
+int ds_serve(const DsModel *m, DsState *s, const char *path, struct DsDraft *dr, int spec_n);
 /* one token; returns the logits [nv] (or NULL on error) */
 const float *ds_forward(const DsModel *m, DsState *s, int token);
 /* out[r] = argmax of rows[r][0..n) for r < T (the first maximum), over all threads */

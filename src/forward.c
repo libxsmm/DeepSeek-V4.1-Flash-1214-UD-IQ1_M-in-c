@@ -47,7 +47,6 @@ const char *const ds_prof_name[DSP_N] = {
 
 #define AK 32            /* keys per attention task chunk */
 #define HB 8             /* q heads per attention task */
-#define NRC 16           /* compressor input ring slots: >= ratio + DS_MAXT */
 enum { GA_PROJ, GA_IQ, GA_O, GA_OA, GA_AO, GA_RL, GA_ACT, GA_Y, GA_EKV, NGATH };
 
 /* per-token buffers ([DS_MAXT][size] each; a token's view offsets them by t * size) */
@@ -64,7 +63,7 @@ typedef struct {
     float *apart;                        /* attention partials [heads][DS_MAXT][maxck][D + 2] */
     float **win;                         /* [L] -> [cap][D]: window K (= V) rows, slot p % cap */
     float **comp, **ik;                  /* [L] (kv sources) -> [ctx / ratio + 1][D], [..][ID] */
-    float **cring;                       /* [L] (ratio-2 sources) -> [NRC][2][D]: compressor kv, score inputs */
+    float **cring;                       /* [L] (ratio-2 sources) -> [cap][2][D]: compressor kv, score inputs, slot p % cap */
 } GBuf;
 typedef struct {
 #define DECLS(f) size_t f;
@@ -145,7 +144,7 @@ DsState *ds_state_new_slack(const DsModel *m, int ctx, int swa_slack)
             if (l->kv_src == il) {
                 const size_t nr = (size_t)ctx / l->ratio + DS_MAXT + 1;
                 kvb += nr * (D + m->ID) * 4 + 128;
-                if (l->ratio > 1) kvb += (size_t)NRC * 2 * D * 4 + 64;
+                if (l->ratio > 1) kvb += (size_t)s->cap * 2 * D * 4 + 64;
             }
         }
         Arena a = { NULL, 0, per_tok * DS_MAXT + 64 * 64 + napart * 4 + kvb + 4 * ((size_t)L * sizeof(float *) + 64) +
@@ -171,7 +170,7 @@ DsState *ds_state_new_slack(const DsModel *m, int ctx, int swa_slack)
                 const size_t nr = (size_t)ctx / l->ratio + DS_MAXT + 1;
                 b->comp[il] = (float *)bump(&a, sizeof(float) * nr * D);
                 b->ik[il] = (float *)bump(&a, sizeof(float) * nr * m->ID);
-                if (l->ratio > 1) b->cring[il] = (float *)bump(&a, sizeof(float) * NRC * 2 * D);
+                if (l->ratio > 1) b->cring[il] = (float *)bump(&a, sizeof(float) * s->cap * 2 * D);
             }
             if (!b->win[il] || (l->kv_src == il && !b->ik[il])) { fprintf(stderr, "ds41: state arena too small\n"); return NULL; }
         }
@@ -691,7 +690,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                                 memcpy(cr, lat, sizeof(float) * D);
                                 rope_tail(cr, D, NR2, p, fr, 1.0f);
                             } else {
-                                float *rs = b->cring[il] + (size_t)(p % NRC) * 2 * D;
+                                float *rs = b->cring[il] + (size_t)(p % cap) * 2 * D;
                                 memcpy(rs, v->ckv, sizeof(float) * D);
                                 memcpy(rs + D, v->cgt, sizeof(float) * D);
                             }
@@ -708,9 +707,9 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                         float lat[1024];
                         for (int i = 0; i < D; i++) {
                             float mx = -INFINITY, sum = 0.0f, acc = 0.0f, e[8];
-                            for (int k = 0; k < r; k++) mx = fmaxf(mx, b->cring[il][(size_t)((p + 1 - r + k) % NRC) * 2 * D + D + i]);
-                            for (int k = 0; k < r; k++) { e[k] = expf(b->cring[il][(size_t)((p + 1 - r + k) % NRC) * 2 * D + D + i] - mx); sum += e[k]; }
-                            for (int k = 0; k < r; k++) acc += b->cring[il][(size_t)((p + 1 - r + k) % NRC) * 2 * D + i] * (e[k] / sum);
+                            for (int k = 0; k < r; k++) mx = fmaxf(mx, b->cring[il][(size_t)((p + 1 - r + k) % cap) * 2 * D + D + i]);
+                            for (int k = 0; k < r; k++) { e[k] = expf(b->cring[il][(size_t)((p + 1 - r + k) % cap) * 2 * D + D + i] - mx); sum += e[k]; }
+                            for (int k = 0; k < r; k++) acc += b->cring[il][(size_t)((p + 1 - r + k) % cap) * 2 * D + i] * (e[k] / sum);
                             lat[i] = acc;
                         }
                         rmsnorm(lat, lat, P(l->cnorm), D, m->eps);
