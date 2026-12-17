@@ -78,8 +78,7 @@ struct DsState {
     TokStride ts;
     float *logits;
     uint64_t step;
-    DsFlag flag[NGATH][DS_MAXG] __attribute__((aligned(64)));
-    DsFlag arr[DS_MAXG];                 /* per group: gather arrivals of the current sweep */
+    DsFlag *sy[DS_MAXG];                 /* per group, on its node: gather flags [NGATH], arrivals [NGATH] */
 };
 
 static GBuf tview(const DsState *s, int g, int t)
@@ -156,6 +155,7 @@ DsState *ds_state_new_slack(const DsModel *m, int ctx, int swa_slack)
 #define ALLOCF(f) b->f = (float *)bump(&a, sizeof(float) * ts->f * DS_MAXT);
 #define ALLOCQ(f) b->f = (int8_t *)bump(&a, ts->f * DS_MAXT);
         TOKF(ALLOCF) TOKQ(ALLOCQ)
+        s->sy[g] = (DsFlag *)bump(&a, sizeof(DsFlag) * (NGATH + 1));
         b->sel = (int *)bump(&a, sizeof(int) * (size_t)DS_MAXT * m->topk);
         b->nsel = (int *)bump(&a, sizeof(int) * DS_MAXT);
         b->apart = (float *)bump(&a, sizeof(float) * napart);
@@ -399,7 +399,7 @@ static void gather_a(DsState *s, int k, int ns, const size_t *boff, const int *c
         for (int h = 0; h < ds_g.ng; h++) buf[i][h] = *(float *const *)((const char *)&s->gb[h] + boff[i]);
         sg[i] = (DsGSeg){ buf[i], lo[i], hi[i], nseg[i], stride[i] };
     }
-    ds_gather_v(s->flag[k], s->arr, target, sg, ns, seq, me);
+    ds_gather_v(s->sy, k, NGATH, target, sg, ns, seq, me);
 }
 
 void ds_run_jobs(const Job *j, int n, int T, const Me *me)
@@ -433,13 +433,19 @@ void ds_run_jobs(const Job *j, int n, int T, const Me *me)
 }
 
 
-void ds_gather_v(DsFlag *flag, DsFlag *arrive, uint64_t target, const DsGSeg *sg, int ns, uint64_t seq, const Me *me)
+void ds_gather_v(DsFlag *const *sy, int k, int ka, uint64_t target, const DsGSeg *sg, int ns, uint64_t seq, const Me *me)
 {
+    static int bar = -1;
+    if (bar < 0) bar = getenv("DS_GATHER_BAR") && atoi(getenv("DS_GATHER_BAR")) > 0;
     const int G = ds_g.ng, g = me->g;
     if (ds_sync_off) return;
     if (G == 1) { gsync(me); return; }
-    if (__atomic_add_fetch(&arrive[g].v, 1, __ATOMIC_ACQ_REL) == target)
-        __atomic_store_n(&flag[g].v, seq, __ATOMIC_RELEASE);
+    if (bar) {
+        /* DS_GATHER_BAR=1: the group barrier says the slice is complete, rank 0 publishes it */
+        gsync(me);
+        if (me->r == 0) __atomic_store_n(&sy[g][k].v, seq, __ATOMIC_RELEASE);
+    } else if (__atomic_add_fetch(&sy[g][ka].v, 1, __ATOMIC_ACQ_REL) == target)
+        __atomic_store_n(&sy[g][k].v, seq, __ATOMIC_RELEASE);
     long tot = 0;
     for (int i = 0; i < ns; i++)
         for (int h = 0; h < G; h++) if (h != g) tot += (long)(sg[i].hi[h] - sg[i].lo[h]) * sg[i].nseg;
@@ -451,7 +457,7 @@ void ds_gather_v(DsFlag *flag, DsFlag *arrive, uint64_t target, const DsGSeg *sg
             const DsGSeg *sv = &sg[i];
             const long n = (long)(sv->hi[h] - sv->lo[h]) * sv->nseg;
             if (base + n > a && n > 0) {
-                while ((int64_t)(__atomic_load_n(&flag[h].v, __ATOMIC_ACQUIRE) - seq) < 0) __builtin_ia32_pause();
+                while ((int64_t)(__atomic_load_n(&sy[h][k].v, __ATOMIC_ACQUIRE) - seq) < 0) __builtin_ia32_pause();
                 const float *src = sv->buf[h];
                 float *d = sv->buf[g];
                 const long x0 = a > base ? a - base : 0, x1 = bnd < base + n ? bnd - base : n;
@@ -543,7 +549,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             for (int g = 0; g < G; g++) { klo[g] = l->ekv.lo[g]; khi[g] = l->ekv.hi[g]; }
     }
     const uint64_t seq0 = ++s->step * 4096;
-    for (int g = 0; g < G; g++) s->arr[g].v = 0;
+    for (int g = 0; g < G; g++) s->sy[g][NGATH].v = 0;
 
 #pragma omp parallel
     {
@@ -1064,10 +1070,16 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             un[nue] = T;
             for (int t = 0; t < T; t++) { ut[nue][t] = t; uk[nue][t] = K; }
             {
-                const int nf = fhi[g] - flo[g], nfb = (nf + PB - 1) / PB;
-                for (int x = 0; x < (nue + 1) * nfb; x++)
-                    if (own(x, (nue + 1) * nfb, &me)) {
-                        const int u = x / nfb, f0 = (x % nfb) * PB, f1 = f0 + PB < nf ? f0 + PB : nf;
+                /* items owned by weight bytes (the shared expert's Q8_0/Q6_K rows weigh ~4x the
+                 * routed IQ rows): thread r takes the items starting in its share of the bytes */
+                const int nf = fhi[g] - flo[g], nfb = (nf + PB - 1) / PB, nit = (nue + 1) * nfb;
+                const size_t cs = l->sh_gu.rb, cr = l->gate_up.rb, tot = (size_t)nf * (cs + (size_t)nue * cr);
+                const size_t blo = tot * (size_t)me.r / (size_t)me.n, bhi = tot * (size_t)(me.r + 1) / (size_t)me.n;
+                for (int x = 0; x < nit; x++) {
+                    const int u = (x / nfb + nue) % (nue + 1), f0 = (x % nfb) * PB, f1 = f0 + PB < nf ? f0 + PB : nf;
+                    const size_t at = x < nfb ? (size_t)f0 * cs : (size_t)nf * cs + ((size_t)(x / nfb - 1) * nf + f0) * cr;
+                    if (at < blo || at >= bhi) continue;
+                    {
                         const float *X[DS_MAXT], *XD[DS_MAXT];
                         const int8_t *XQ[DS_MAXT];
                         float *A[DS_MAXT], scu[DS_MAXT];
@@ -1079,6 +1091,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                         if (u == nue) pair_act(&l->sh_gu, 0, g, f0, f1, T, X, sq ? XQ : NULL, XD, A, scu, l->clamp_s);
                         else pair_act(&l->gate_up, ue[u], g, f0, f1, un[u], X, eq ? XQ : NULL, XD, A, scu, l->clamp_e);
                     }
+                }
                 const size_t bo[1] = { OFF(act) };
                 const int *lo_[1] = { flo }, *hi_[1] = { fhi }, ns_[1] = { T * (K + 1) }, st_[1] = { F };
                 GATHERV(DSP_EXP_UP, GA_ACT, 1, bo, lo_, hi_, ns_, st_);
@@ -1215,7 +1228,7 @@ int ds_draft_inject(const DsModel *m, DsState *s, const float *taps, int n, int 
         dlo[g] = m->layer[0].wkv.lo[g]; dhi[g] = m->layer[0].wkv.hi[g];
     }
     const uint64_t seq0 = ++s->step * 4096;
-    for (int g = 0; g < G; g++) s->arr[g].v = 0;
+    for (int g = 0; g < G; g++) s->sy[g][NGATH].v = 0;
 #pragma omp parallel
     {
         const int tid = ds_tid();

@@ -6,11 +6,15 @@
 #define DS_TEAM_H
 
 #include <omp.h>
+#include <stddef.h>
 #include <time.h>
 
 void ds_team_barrier(void);
 /* barrier among the n threads of group g; me = rank in the group */
 void ds_group_barrier(int g, int me, int n);
+/* group g's barrier lines in caller-provided zeroed memory (on the group's node) */
+size_t ds_group_barrier_bytes(void);
+void ds_group_barrier_place(int g, void *zeroed);
 
 static inline int  ds_tid(void)  { return omp_get_thread_num(); }
 static inline int  ds_nth(void)  { return omp_get_num_threads(); }

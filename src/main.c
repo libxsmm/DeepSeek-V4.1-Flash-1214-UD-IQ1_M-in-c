@@ -230,6 +230,15 @@ int main(int argc, char **argv)
                 printf("  %-16s wall %6.3f  max-work %6.3f (t%3d g%d)  mean-work %6.3f  mean-wait %6.3f", ds_prof_name[k],
                        1e3 * wall / n, 1e3 * mx / n, at, ds_g.grp[at], 1e3 * sw / nt / n, 1e3 * sx / nt / n);
                 if (by[k] > 0 && wall > 0) printf("  %5.3f GB  %6.0f / %6.0f GB/s", by[k] / 1e9, by[k] * n / wall / 1e9, by[k] * n / mx / 1e9);
+                /* group means: imbalance between groups vs within one */
+                double gs[DS_MAXG] = { 0 }, gmn = 1e30, gmx = 0;
+                for (int t = 0; t < nt; t++) gs[ds_g.grp[t]] += ds_prof_work[t][k];
+                for (int g = 0; g < ds_g.ng; g++) {
+                    const double v = gs[g] / ds_g.nth[g];
+                    gmn = v < gmn ? v : gmn;
+                    gmx = v > gmx ? v : gmx;
+                }
+                if (ds_g.ng > 1 && mx > 0) printf("  groups %.3f..%.3f", 1e3 * gmn / n, 1e3 * gmx / n);
                 printf("\n");
             }
             printf("  %-16s wall %6.3f  %.3f GB/token  %.0f GB/s\n", "total", 1e3 * tw / n, tb / 1e9, tb * n / tw / 1e9);

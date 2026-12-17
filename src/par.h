@@ -48,13 +48,13 @@ typedef struct {
 void ds_run_jobs(const Job *j, int n, int T, const Me *me);
 
 /* A gather of several buffers under one flag, without a barrier before: every thread of the
- * group calls it once its own writes are done; the arrival that brings arrive[g] to target
- * publishes this group's slices (arrive[g] counts every gather of the group, so target = calls
+ * group calls it once its own writes are done; the arrival that brings sy[g][ka] to target
+ * publishes this group's slices as sy[g][k] = seq (sy[g][ka] counts every gather of the group, so target = calls
  * so far x group size); then the other groups' slices (nseg segments [lo + j*stride, hi +
  * j*stride) each) are pulled from their replicas buf[h] into ours. Ends with a group barrier. */
 typedef struct { uint64_t v; char pad[56]; } DsFlag;
 typedef struct { float *const *buf; const int *lo, *hi; int nseg, stride; } DsGSeg;
-void ds_gather_v(DsFlag *flag, DsFlag *arrive, uint64_t target, const DsGSeg *sg, int ns, uint64_t seq,
+void ds_gather_v(DsFlag *const *sy, int k, int ka, uint64_t target, const DsGSeg *sg, int ns, uint64_t seq,
                  const Me *me);
 
 #endif /* DS_PAR_H */

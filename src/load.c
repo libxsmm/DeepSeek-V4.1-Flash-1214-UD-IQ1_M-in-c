@@ -46,6 +46,11 @@ void ds_groups_init(void)
         ds_g.rank[t] = ds_g.nth[g]++;
     }
     for (int g = 0; g < ds_g.ng; g++) ds_g.cum[g + 1] = ds_g.cum[g] + ds_g.nth[g];
+    for (int g = 0; g < ds_g.ng; g++)
+        if (ds_g.node[g] >= 0) {
+            void *p = ds_alloc_node(ds_group_barrier_bytes(), ds_g.node[g]);
+            if (p) { memset(p, 0, ds_group_barrier_bytes()); ds_group_barrier_place(g, p); }
+        }
     printf("ds41: %d threads in %d group(s):", nth, ds_g.ng);
     for (int g = 0; g < ds_g.ng; g++) printf(" node %d x%d", ds_g.node[g], ds_g.nth[g]);
     printf("\n");
