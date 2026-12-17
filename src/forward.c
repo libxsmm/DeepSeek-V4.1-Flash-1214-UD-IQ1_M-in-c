@@ -392,7 +392,7 @@ static void engram_ids(const DsModel *m, const int *toks, int p, int e, uint32_t
 
 /* int8 activations: q8_tr for the trunk (attention, shared expert, engram, lm_head), q8_ex for the
  * routed experts; q8_mode when either needs the quantized FFN / attention input */
-static int q8_mode = -1, q8_tr, q8_ex, nfold, qpriv, iq_cost, mixdef, ak = AK, item_cut, dyn_up, arrive_bar;
+static int q8_mode = -1, q8_tr, q8_ex, nfold, qpriv, iq_cost, mixdef, ak = AK, item_cut, dyn_tail, arrive_bar;
 
 /* time per weight byte of a type's int8 GEMV relative to Q8_0 = 100 (GNR, one SNC domain streaming:
  * benchmarks/roofs.sh) */
@@ -610,8 +610,10 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
         iq_cost = getenv("DS_IQ_COST") ? atoi(getenv("DS_IQ_COST")) : 150;   /* GNR sweep 100..175 */
         /* DS_ITEM_CUT=0: gate/up items whole, owned by the thread their cost starts in */
         item_cut = !(getenv("DS_ITEM_CUT") && atoi(getenv("DS_ITEM_CUT")) == 0);
-        /* DS_DYN_UP=1: gate/up items claimed dynamically within the group (same results) */
-        dyn_up = getenv("DS_DYN_UP") && atoi(getenv("DS_DYN_UP")) > 0;
+        /* DS_DYN_TAIL: percent of the gate/up cost at the end claimed dynamically within the group
+         * (same results; 100 = all, slower: one contended counter) */
+        dyn_tail = getenv("DS_DYN_TAIL") ? atoi(getenv("DS_DYN_TAIL")) : 20;   /* GNR sweep 0..35 */
+        dyn_tail = dyn_tail < 0 ? 0 : dyn_tail > 100 ? 100 : dyn_tail;
         /* DS_PFW: KB of the next weight phase each thread prefetches into L2 while it waits (0 off) */
         ds_pfw = (size_t)(getenv("DS_PFW") ? atoi(getenv("DS_PFW")) : 512) << 10;
         arrive_bar = !(getenv("DS_ARRIVE_BAR") && atoi(getenv("DS_ARRIVE_BAR")) == 0);
@@ -1233,17 +1235,30 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 const size_t cs = l->sh_gu.rb * (size_t)tcost(l->sh_gu.type),
                              cr = l->gate_up.rb * (size_t)tcost(l->gate_up.type) * (size_t)iq_cost / 100,
                              tot = (size_t)nf * (cs + (size_t)nue * cr);
-                const size_t blo = tot * (size_t)me.r / (size_t)me.n, bhi = tot * (size_t)(me.r + 1) / (size_t)me.n;
-                /* dyn_up: items claimed from the group's counter (this layer's parity; rank 0 clears
-                 * the other one, last used a layer ago and next used after this layer's barriers) */
+#define ITEM_AT(x) ((x) < nfb ? (size_t)((x) % nfb) * PB * cs : (size_t)nf * cs + ((size_t)((x) / nfb - 1) * nf + (size_t)((x) % nfb) * PB) * cr)
+                /* dyn_tail % of the cost at the end: whole items claimed from the group's counter (this
+                 * layer's parity; rank 0 clears the other one, last used a layer ago and next used after
+                 * this layer's barriers); the head split statically by cost */
+                int xd = nit;
+                if (dyn_tail) {
+                    const size_t cut = tot / 100 * (size_t)(100 - dyn_tail);
+                    xd = 0;
+                    while (xd < nit && ITEM_AT(xd) < cut) xd++;
+                }
+                const size_t tots = xd < nit ? ITEM_AT(xd) : tot;
+                const size_t blo = tots * (size_t)me.r / (size_t)me.n, bhi = tots * (size_t)(me.r + 1) / (size_t)me.n;
                 uint64_t *ctr = &s->sy[g][NGATH + 1 + (il & 1)].v;
-                if (dyn_up && me.r == 0) __atomic_store_n(&s->sy[g][NGATH + 1 + ((il + 1) & 1)].v, 0, __ATOMIC_RELAXED);
-                for (int x = dyn_up ? (int)__atomic_fetch_add(ctr, 1, __ATOMIC_RELAXED) : 0; x < nit;
-                     x = dyn_up ? (int)__atomic_fetch_add(ctr, 1, __ATOMIC_RELAXED) : x + 1) {
+                if (dyn_tail && me.r == 0) __atomic_store_n(&s->sy[g][NGATH + 1 + ((il + 1) & 1)].v, 0, __ATOMIC_RELAXED);
+                for (int x = 0, dyn = 0; x < nit; x = dyn ? xd + (int)__atomic_fetch_add(ctr, 1, __ATOMIC_RELAXED) : x + 1) {
+                    if (!dyn && x == xd) {
+                        dyn = 1;
+                        x = xd + (int)__atomic_fetch_add(ctr, 1, __ATOMIC_RELAXED);
+                        if (x >= nit) break;
+                    }
                     const int u = (x / nfb + nue) % (nue + 1);
                     int f0 = (x % nfb) * PB, f1 = f0 + PB < nf ? f0 + PB : nf;
-                    const size_t at = x < nfb ? (size_t)f0 * cs : (size_t)nf * cs + ((size_t)(x / nfb - 1) * nf + f0) * cr;
-                    if (dyn_up) {
+                    const size_t at = ITEM_AT(x);
+                    if (dyn) {
                     } else if (item_cut) {
                         /* the pairs whose cost starts in this thread's share (items cut at its bounds) */
                         const size_t c = x < nfb ? cs : cr, end = at + (size_t)(f1 - f0) * c;
@@ -1266,6 +1281,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                         else pair_act(&l->gate_up, ue[u], g, f0, f1, un[u], X, eq ? XQ : NULL, XD, A, scu, l->clamp_e, rp_act);
                     }
                 }
+#undef ITEM_AT
                 const size_t bo[1] = { OFF(act) };
                 const int *lo_[1] = { flo }, *hi_[1] = { fhi }, ns_[1] = { T * (K + 1) }, st_[1] = { F };
                 if (ds_pfw) {
