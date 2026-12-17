@@ -49,6 +49,7 @@ const char *const ds_prof_name[DSP_N] = {
 #define AKMIN 8
 #define HB 8             /* q heads per attention task (at most: fewer when tasks < threads) */
 #define PB 8             /* gate/up pairs per item */
+#define RKC 8            /* router row parts at most (each a multiple of 64 inputs) */
 enum { GA_PROJ, GA_IQ, GA_O, GA_OA, GA_AO, GA_RL, GA_ACT, GA_Y, GA_EKV, NGATH };
 
 /* per-token buffers ([DS_MAXT][size] each; a token's view offsets them by t * size) */
@@ -123,7 +124,7 @@ DsState *ds_state_new_slack(const DsModel *m, int ctx, int swa_slack)
     TokStride *ts = &s->ts;
     ts->xs = (size_t)DS_HC * E; ts->xx = ts->xn = ts->ao = ts->y = E;
     ts->qa = ts->qr = m->QL; ts->kvr = ts->ckv = ts->cgt = ts->kb = D; ts->iw = 64;
-    ts->q = ts->o = HD; ts->iq = (size_t)m->IH * m->ID; ts->oa = (size_t)m->G * m->OL; ts->rl = m->NE;
+    ts->q = ts->o = HD; ts->iq = (size_t)m->IH * m->ID; ts->oa = (size_t)m->G * m->OL; ts->rl = (size_t)m->NE * RKC;
     ts->act = (size_t)(m->K + 1) * m->F; ts->ekv = (size_t)(DS_HC + 1) * E; ts->erow = (size_t)(m->ecols ? m->ecols : 1) * (m->pd ? m->pd : CH);
     ts->mixp = (size_t)nfc * DS_MIX; ts->ssp = nfc; ts->stE = nch; ts->est = (size_t)3 * nfc;
     ts->dxn = nch; ts->dqr = m->QL / CH; ts->doq = HD / CH; ts->doa = ts->oa / CH + 1; ts->dact = ts->act / CH; ts->der = ts->erow / CH;
@@ -391,7 +392,7 @@ static void engram_ids(const DsModel *m, const int *toks, int p, int e, uint32_t
 
 /* int8 activations: q8_tr for the trunk (attention, shared expert, engram, lm_head), q8_ex for the
  * routed experts; q8_mode when either needs the quantized FFN / attention input */
-static int q8_mode = -1, q8_tr, q8_ex, nfold, qpriv, iq_cost, mixdef, ak = AK, item_cut, dyn_up;
+static int q8_mode = -1, q8_tr, q8_ex, nfold, qpriv, iq_cost, mixdef, ak = AK, item_cut, dyn_up, arrive_bar;
 
 /* time per weight byte of a type's int8 GEMV relative to Q8_0 = 100 (GNR, one SNC domain streaming:
  * benchmarks/roofs.sh) */
@@ -415,6 +416,8 @@ enum { TQ_PROJ = 2, TQ_QB = 4, TQ_WOA = 8, TQ_WOB = 16, TQ_SH = 32, TQ_HEAD = 64
 #define SYNC(ph) do { if (ds_prof_on) { const double t_ = ds_now(); ds_prof_work[tid][ph] += t_ - tp_; gsync(&me); \
                       tp_ = ds_now(); ds_prof_wait[tid][ph] += tp_ - t_; } else gsync(&me); } while (0)
 #define OFF(field) offsetof(GBuf, field)
+/* arm the wait-time prefetch with this thread's rows of jobs pj[0..n) */
+#define PFJ(pj, n) do { ds_pf_reset(); if (ds_pfw) ds_run_jobs(pj, n, 0, &me); } while (0)
 /* a gather straight after this thread's writes (no barrier before) of nb_ buffers */
 #define GATHERV(ph, k, nb_, bo, l, h, nsg_, st) do { if (ds_prof_on) { const double t_ = ds_now(); ds_prof_work[tid][ph] += t_ - tp_; tp_ = t_; } \
                       const double t_ = ds_prof_on ? ds_now() : 0; narr++; \
@@ -429,10 +432,14 @@ static void arrive_wait(DsState *s, int k, uint64_t seq, uint64_t target, const 
     const int G = ds_g.ng, g = me->g;
     if (ds_sync_off) return;
     if (G == 1) { gsync(me); return; }
-    if (__atomic_add_fetch(&s->sy[g][NGATH].v, 1, __ATOMIC_ACQ_REL) == target)
+    if (arrive_bar) {
+        /* DS_ARRIVE_BAR: the group barrier is the arrival (no contended counter), rank 0 publishes */
+        gsync(me);
+        if (me->r == 0) __atomic_store_n(&s->sy[g][k].v, seq, __ATOMIC_RELEASE);
+    } else if (__atomic_add_fetch(&s->sy[g][NGATH].v, 1, __ATOMIC_ACQ_REL) == target)
         __atomic_store_n(&s->sy[g][k].v, seq, __ATOMIC_RELEASE);
     for (int h = 0; h < G; h++)
-        while ((int64_t)(__atomic_load_n(&s->sy[h][k].v, __ATOMIC_ACQUIRE) - seq) < 0) __builtin_ia32_pause();
+        while ((int64_t)(__atomic_load_n(&s->sy[h][k].v, __ATOMIC_ACQUIRE) - seq) < 0) ds_spin();
 }
 
 /* byte offsets of a GBuf field's replicas (relative to group 0's) for push_rows */
@@ -469,6 +476,11 @@ void ds_run_jobs(const Job *j, int n, int T, const Me *me)
             const long r0 = lo <= base ? 0 : (long)((lo - base + w->rb - 1) / w->rb);
             long r1 = hi >= base + sz ? nr : (long)((hi - base + w->rb - 1) / w->rb);
             if (r1 > nr) r1 = nr;
+            if (T == 0) {   /* arm the wait-time prefetch of these rows instead */
+                if (r0 < r1) ds_pf_add(w->gp[g] + ((size_t)j[i].e * nr + r0) * w->rb, (size_t)(r1 - r0) * w->rb);
+                base += sz;
+                continue;
+            }
             const unsigned char *W = w->gp[g] + (size_t)j[i].e * nr * w->rb;
             float *y[DS_MAXT];
             for (int t = 0; t < T; t++) y[t] = j[i].Y[t] + w->lo[g];
@@ -501,7 +513,7 @@ void ds_gather_v(DsFlag *const *sy, int k, int ka, uint64_t target, const DsGSeg
             __atomic_store_n(&sy[g][k].v, seq, __ATOMIC_RELEASE);
             if (bar == 2)
                 for (int h = 0; h < G; h++)
-                    while ((int64_t)(__atomic_load_n(&sy[h][k].v, __ATOMIC_ACQUIRE) - seq) < 0) __builtin_ia32_pause();
+                    while ((int64_t)(__atomic_load_n(&sy[h][k].v, __ATOMIC_ACQUIRE) - seq) < 0) ds_spin();
         }
         if (bar == 2) gsync(me);
     } else if (__atomic_add_fetch(&sy[g][ka].v, 1, __ATOMIC_ACQ_REL) == target)
@@ -517,7 +529,7 @@ void ds_gather_v(DsFlag *const *sy, int k, int ka, uint64_t target, const DsGSeg
             const DsGSeg *sv = &sg[i];
             const long n = (long)(sv->hi[h] - sv->lo[h]) * sv->nseg;
             if (base + n > a && n > 0) {
-                while ((int64_t)(__atomic_load_n(&sy[h][k].v, __ATOMIC_ACQUIRE) - seq) < 0) __builtin_ia32_pause();
+                while ((int64_t)(__atomic_load_n(&sy[h][k].v, __ATOMIC_ACQUIRE) - seq) < 0) ds_spin();
                 const float *src = sv->buf[h];
                 float *d = sv->buf[g];
                 const long x0 = a > base ? a - base : 0, x1 = bnd < base + n ? bnd - base : n;
@@ -567,6 +579,12 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
 {
     const int E = m->E, H = m->H, D = m->D, QL = m->QL, F = m->F, K = m->K, NR2 = m->NR / 2, ID = m->ID, IH = m->IH;
     const int HD = H * D, nch = E / CH, nfc = DS_HC * nch, G = ds_g.ng, pos = s->pos, HDG = H / m->G * D;
+    /* DS_RKC: router row parts (power of 2 up to RKC): 64 rows a group leave 1 or 2 whole rows per thread;
+     * 8 parts: -0.06 ms/tok on GNR, but the reassociated logits flip near-tie routes (int8 KL vs the
+     * spec 0.089 -> 0.121 on the 29-token prompt), so 1 by default (bit-identical to the row kernel) */
+    int rkc = getenv("DS_RKC") ? atoi(getenv("DS_RKC")) : 1;
+    if (rkc < 1 || rkc > RKC) rkc = RKC;
+    while (rkc > 1 && E % (64 * rkc)) rkc /= 2;
     if (T < 1 || T > DS_MAXT || pos + T > s->ctx) return -1;
     for (int t = 0; t < T; t++) if (tok[t] < 0 || tok[t] >= m->nv) return -1;
     if (q8_mode < 0) {
@@ -594,6 +612,9 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
         item_cut = !(getenv("DS_ITEM_CUT") && atoi(getenv("DS_ITEM_CUT")) == 0);
         /* DS_DYN_UP=1: gate/up items claimed dynamically within the group (same results) */
         dyn_up = getenv("DS_DYN_UP") && atoi(getenv("DS_DYN_UP")) > 0;
+        /* DS_PFW: KB of the next weight phase each thread prefetches into L2 while it waits (0 off) */
+        ds_pfw = (size_t)(getenv("DS_PFW") ? atoi(getenv("DS_PFW")) : 512) << 10;
+        arrive_bar = !(getenv("DS_ARRIVE_BAR") && atoi(getenv("DS_ARRIVE_BAR")) == 0);
     }
     for (int t = 0; t < T; t++) s->toks[pos + t] = tok[t];
     int tapi[DS_MAXL];
@@ -795,6 +816,10 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 }
                 if (l->topk_src == il) SEG(iw, ilo, ihi);
 #undef SEG
+                {
+                    const Job pj[2] = { { .w = &l->wq_b }, { .w = &l->iwq } };
+                    PFJ(pj, l->topk_src == il ? 2 : 1);
+                }
                 GATHERV(DSP_PROJ, GA_PROJ, nb, bo, lo_, hi_, ns_, st_);
             }
             /* ---- per token: q_a norm (+ int8), window K into the ring, compressor inputs and rows */
@@ -880,6 +905,11 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 Job jb[2] = { { &l->wq_b, 0, X, XQS(l->wq_b, TQ_QB), XD, Y[0], NULL, NULL }, { &l->iwq, 0, X, XQS(l->iwq, TQ_QB), XD, Y[1], NULL, rp_iq } };
                 const int idx = l->topk_src == il;
                 ds_run_jobs(jb, idx ? 2 : 1, T, &me);
+                {
+                    Job pj[8];
+                    for (int k = 0; k < m->G; k++) pj[k] = (Job){ .w = &l->wo_a[k] };
+                    PFJ(pj, m->G);
+                }
                 if (idx) {
                     const size_t bo[1] = { OFF(iq) };
                     const int *lo_[1] = { iqlo }, *hi_[1] = { iqhi }, ns_[1] = { T }, st_[1] = { (int)s->ts.iq };
@@ -1058,6 +1088,10 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                     jb[k] = (Job){ &l->wo_a[k], 0, X[k], (q8_tr & TQ_WOA) && ds_have_q8(l->wo_a[k].type) ? XQ[k] : NULL, XD[k], Y[k], NULL, rp_oa };
                 }
                 ds_run_jobs(jb, m->G, T, &me);
+                {
+                    const Job pj[1] = { { .w = &l->wo_b } };
+                    PFJ(pj, 1);
+                }
                 const size_t bo[1] = { OFF(oa) };
                 const int *lo_[1] = { olo }, *hi_[1] = { ohi }, ns_[1] = { T * m->G }, st_[1] = { m->OL };
                 GATHERV(DSP_WO, GA_OA, 1, bo, lo_, hi_, ns_, st_);
@@ -1078,6 +1112,10 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 for (int t = 0; t < T; t++) { X[t] = bt[t].oa; XQ[t] = bt[t].oaq; XD[t] = bt[t].doa; Y[t] = bt[t].ao; }
                 Job jb[1] = { { &l->wo_b, 0, X, XQS(l->wo_b, TQ_WOB), XD, Y, NULL, rp_ao } };
                 ds_run_jobs(jb, 1, T, &me);
+                {
+                    const Job pj[1] = { { .w = &l->router } };
+                    PFJ(pj, 1);
+                }
                 const size_t bo[1] = { OFF(ao) };
                 const int *lo_[1] = { elo }, *hi_[1] = { ehi }, ns_[1] = { T }, st_[1] = { (int)s->ts.ao };
                 GATHERV(DSP_WO, GA_AO, 1, bo, lo_, hi_, ns_, st_);
@@ -1116,13 +1154,34 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             /* ---- router logits (rows); the shared expert runs with the routed ones */
             const int eq = q8_ex && ds_have_q8(l->gate_up.type), sq = (q8_tr & TQ_SH) && ds_have_q8(l->sh_gu.type);
             {
-                const float *X[DS_MAXT];
-                float *Y[DS_MAXT];
-                for (int t = 0; t < T; t++) { X[t] = bt[t].xn; Y[t] = bt[t].rl; }
-                Job jb[1] = { { &l->router, 0, X, NULL, NULL, Y, ivf, rp_rl } };
-                ds_run_jobs(jb, 1, T, &me);
+                /* units of (row, 1/rkc of the row); partial dots [e][kc], summed in kc order by the routing */
+                const int nrl = nhi[g] - nlo[g], nu = nrl * rkc, KC = E / rkc;
+                for (int x = 0; x < nu; x++)
+                    if (own(x, nu, &me)) {
+                        const int e = x / rkc, kc = x % rkc;
+                        const float *w = (const float *)l->router.gp[g] + (size_t)e * E + (size_t)kc * KC;
+                        for (int t = 0; t < T; t++) {
+                            float *d = bt[t].rl + (size_t)(nlo[g] + e) * rkc + kc;
+                            *d = ds_dotf(bt[t].xn + (size_t)kc * KC, w, KC);
+                            push_rows(rp_rl, g, d, sizeof(float));
+                        }
+                    }
+                if (T == 1 && ds_pfw) {
+                    /* the shared expert pairs this thread will own (the item split depends on the
+                     * number of selected experts only, K for one token) */
+                    const int nf = fhi[g] - flo[g];
+                    const size_t cs = l->sh_gu.rb * (size_t)tcost(l->sh_gu.type),
+                                 cr = l->gate_up.rb * (size_t)tcost(l->gate_up.type) * (size_t)iq_cost / 100,
+                                 tot = (size_t)nf * (cs + (size_t)K * cr);
+                    const size_t blo = tot * (size_t)me.r / (size_t)me.n, bhi = tot * (size_t)(me.r + 1) / (size_t)me.n;
+                    const long f0 = (long)((blo + cs - 1) / cs), f1l = (long)((bhi + cs - 1) / cs), f1 = f1l < nf ? f1l : nf;
+                    ds_pf_reset();
+                    if (f0 < f1) ds_pf_add(l->sh_gu.gp[g] + 2 * (size_t)f0 * l->sh_gu.rb, 2 * (size_t)(f1 - f0) * l->sh_gu.rb);
+                }
+                int rlo[DS_MAXG], rhi[DS_MAXG];
+                for (int h = 0; h < G; h++) { rlo[h] = nlo[h] * rkc; rhi[h] = nhi[h] * rkc; }
                 const size_t bo[1] = { OFF(rl) };
-                const int *lo_[1] = { nlo }, *hi_[1] = { nhi }, ns_[1] = { T }, st_[1] = { (int)s->ts.rl };
+                const int *lo_[1] = { rlo }, *hi_[1] = { rhi }, ns_[1] = { T }, st_[1] = { (int)s->ts.rl };
                 GATHERV(DSP_ROUTER, GA_RL, 1, bo, lo_, hi_, ns_, st_);
             }
             /* ---- routing (every thread): sqrt-softplus scores, biased top-K, normalized weights */
@@ -1134,7 +1193,9 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                     const float *lg = bt[t].rl;
                     float sc[1024], pr[1024];
                     for (int e = 0; e < m->NE; e++) {
-                        const float x = lg[e];
+                        float x = 0.0f;
+                        for (int kc = 0; kc < rkc; kc++) x += lg[(size_t)e * rkc + kc];
+                        x *= ivf[t];
                         pr[e] = sqrtf(x > 20.0f ? x : log1pf(expf(x)));
                         sc[e] = pr[e] + pb[e];
                     }
@@ -1207,6 +1268,14 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 }
                 const size_t bo[1] = { OFF(act) };
                 const int *lo_[1] = { flo }, *hi_[1] = { fhi }, ns_[1] = { T * (K + 1) }, st_[1] = { F };
+                if (ds_pfw) {
+                    const int ne_ = ehi[g] - elo[g];
+                    const int r0 = (int)((long)ne_ * me.r / me.n), r1 = (int)((long)ne_ * (me.r + 1) / me.n);
+                    ds_pf_reset();
+                    for (int u = 0; u < nue; u++)
+                        ds_pf_add(l->down.gp[g] + ((size_t)ue[u] * ne_ + r0) * l->down.rb, (size_t)(r1 - r0) * l->down.rb);
+                    ds_pf_add(l->sh_down.gp[g] + (size_t)r0 * l->sh_down.rb, (size_t)(r1 - r0) * l->sh_down.rb);
+                }
                 GATHERV(DSP_EXP_UP, GA_ACT, 1, bo, lo_, hi_, ns_, st_);
             }
             const int dq = q8_ex && ds_have_q8(l->down.type), dsq = (q8_tr & TQ_SH) && ds_have_q8(l->sh_down.type);
@@ -1262,6 +1331,19 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 }
                 const size_t bo[1] = { OFF(y) };
                 const int *lo_[1] = { elo }, *hi_[1] = { ehi }, ns_[1] = { T }, st_[1] = { (int)s->ts.y };
+                if (ds_pfw) {
+                    const DsLayer *ln_ = il + 1 < m->L ? &m->layer[il + 1] : NULL;
+                    if (!ln_) {
+                        const Job pj[1] = { { .w = &m->out } };
+                        PFJ(pj, 1);
+                    } else if (ln_->engram >= 0) {
+                        const Job pj[1] = { { .w = &ln_->ekv } };
+                        PFJ(pj, 1);
+                    } else {
+                        const Job pj[2] = { { .w = &ln_->wq_a }, { .w = &ln_->wkv } };
+                        PFJ(pj, 2);
+                    }
+                }
                 GATHERV(DSP_EXP_DOWN, GA_Y, 1, bo, lo_, hi_, ns_, st_);
             }
             /* ---- hc_post of the FFN output, by chunk owner: the next layer's attention mix partials

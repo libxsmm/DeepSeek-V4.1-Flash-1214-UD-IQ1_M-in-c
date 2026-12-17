@@ -27,7 +27,7 @@ int main(int argc, char **argv)
         lo[g] = (int)((long)n * g / G);
         hi[g] = (int)((long)n * (g + 1) / G);
     }
-    double tt = 0, tg = 0, tx = 0;
+    double tt = 0, tg = 0, tx = 0, tp = 0, tb = 0;
 #pragma omp parallel
     {
         const Me me = ds_me();
@@ -47,9 +47,31 @@ int main(int argc, char **argv)
         }
         ds_team_barrier();
         const double t3 = ds_now();
-        if (ds_tid() == 0) { tt = (t1 - t0) / iters; tg = (t2 - t1) / iters; tx = (t3 - t2) / iters; }
+        /* push-mode gather (the forward's arrive_wait): group arrival counter, the last arrival
+         * publishes the group's flag, everyone waits for all groups' flags */
+        for (int i = 0; i < iters; i++) {
+            const uint64_t seq = (uint64_t)iters + i + 1;
+            if (__atomic_add_fetch(&sy[me.g][1].v, 1, __ATOMIC_ACQ_REL) == (uint64_t)(iters + i + 1) * (uint64_t)me.n)
+                __atomic_store_n(&sy[me.g][0].v, seq, __ATOMIC_RELEASE);
+            for (int h = 0; h < G; h++)
+                while ((int64_t)(__atomic_load_n(&sy[h][0].v, __ATOMIC_ACQUIRE) - seq) < 0) __builtin_ia32_pause();
+        }
+        ds_team_barrier();
+        const double t4 = ds_now();
+        /* the same with the group barrier as the arrival and rank 0 publishing */
+        for (int i = 0; i < iters; i++) {
+            const uint64_t seq = 2 * (uint64_t)iters + i + 1;
+            gsync(&me);
+            if (me.r == 0) __atomic_store_n(&sy[me.g][0].v, seq, __ATOMIC_RELEASE);
+            for (int h = 0; h < G; h++)
+                while ((int64_t)(__atomic_load_n(&sy[h][0].v, __ATOMIC_ACQUIRE) - seq) < 0) __builtin_ia32_pause();
+        }
+        ds_team_barrier();
+        const double t5 = ds_now();
+        if (ds_tid() == 0) { tt = (t1 - t0) / iters; tg = (t2 - t1) / iters; tx = (t3 - t2) / iters; tp = (t4 - t3) / iters; tb = (t5 - t4) / iters; }
     }
-    printf("threads %3d groups %d  team barrier %.2f us  group barrier %.2f us  gather of %d floats %.2f us\n",
-           omp_get_max_threads(), G, tt * 1e6, tg * 1e6, n, tx * 1e6);
+    printf("threads %3d groups %d  team barrier %.2f us  group barrier %.2f us  gather of %d floats %.2f us  "
+           "push arrive+wait %.2f us  group barrier+publish+wait %.2f us\n",
+           omp_get_max_threads(), G, tt * 1e6, tg * 1e6, n, tx * 1e6, tp * 1e6, tb * 1e6);
     return 0;
 }

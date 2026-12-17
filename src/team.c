@@ -5,6 +5,11 @@
  * stale flag never releases a later barrier; every thread must call it equally often. */
 #include "team.h"
 
+__thread DsPfRange ds_pfq[DS_PFQ];
+__thread int ds_pfn, ds_pfi;
+__thread size_t ds_pfleft;
+size_t ds_pfw;
+
 #define BAR_MAXT   512
 #define BAR_ROUNDS 9
 typedef struct { unsigned v; char pad[60]; } BarLine;
@@ -48,6 +53,6 @@ void ds_group_barrier(int g, int me, int n)
     for (int r = 0, d = 1; d < n; r++, d <<= 1) {
         __atomic_store_n(&fl[((me + d) % n) * BAR_ROUNDS + r].v, e, __ATOMIC_RELEASE);
         while ((int)(__atomic_load_n(&fl[me * BAR_ROUNDS + r].v, __ATOMIC_ACQUIRE) - e) < 0)
-            __builtin_ia32_pause();
+            ds_spin();
     }
 }
