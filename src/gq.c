@@ -1416,47 +1416,104 @@ static void name(float *const *Y, const int8_t *const *XQ, const float *const *D
     }                                                                                          \
 }
 
-/* IQ1_S: u = g + 1 in {0, 1, 2} by vpdpbusd, then per lane (4 weights of one 32-block)
- * 8 (2s + 1) (dp - s4) + (+-1) (2s + 1) s4 = 8 (2s + 1) sum (g + delta) x, as one vpdpwssd of
- * the int16 pair (dp, s4) with (8 (2s + 1), (+-1 - 8) (2s + 1)); 1/8 and d * dx once per 256 */
-AI void iq1s_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *const *DX, const int32_t *const *S4,
+/* IQ1_S: codes u = g + 1 in {0, 1, 2} gathered from a biased copy of the grid, Σ u x by vpdpbusd,
+ * (2s + 1) on dp by vpdpwssd; the shift Σ (delta - 1) x of a 32-block from its activation sum
+ * (per call and token), one vpdpwssd per 256 weights: 8 (2s + 1) Σ (g + delta) x =
+ * 8 (2s + 1) Σ u x + (+-1 - 8) (2s + 1) Σ x; 1/8 and d * dx once per 256 */
+static uint64_t iq1s_gridu[2048] __attribute__((aligned(64)));
+__attribute__((constructor)) static void iq1s_init(void)
+{
+    for (int k = 0; k < 2048; k++) {
+        uint64_t v = 0;
+        for (int j = 0; j < 8; j++) v |= (uint64_t)(uint8_t)((int8_t)(iq1s_grid[k] >> 8 * j) + 1) << 8 * j;
+        iq1s_gridu[k] = v;
+    }
+}
+
+#define S32_MAXIN 8192
+
+AI void iq1s_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *const *DX, const int32_t *const *S32,
                       const BIQ1S *b, int in, int o, const int G)
 {
-    const __m512i one = _mm512_set1_epi8(1);
-    /* the 32 grid indices of a block as words, and the 8 (8 (2s + 1), (+-1 - 8) (2s + 1)) pairs:
-     * per block a few vector ops instead of scalar side data per 64 weights */
-    const __m512i g4 = _mm512_set_epi16(7, 7, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
-    const __m512i sh3 = _mm512_set_epi16(9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0);
+    const __m512i gq = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    const __m512i rl3 = _mm512_setr_epi32(8, 5, 2, 31, 8, 5, 2, 31, 8, 5, 2, 31, 8, 5, 2, 31), m700 = _mm512_set1_epi32(0x700);
+    const __m512i sel[4] = { lanes8_2(0, 1), lanes8_2(2, 3), lanes8_2(4, 5), lanes8_2(6, 7) };
+#define IQ1S_S8(t) (8 * (2 * ((t) & 7) + 1))
+#define IQ1S_C2(t) ((((t) & 8 ? -1 : 1) - 8) * (2 * ((t) & 7) + 1) & 0xFFFF)
+    const __m512i lut_s8 = _mm512_setr_epi32(IQ1S_S8(0), IQ1S_S8(1), IQ1S_S8(2), IQ1S_S8(3), IQ1S_S8(4), IQ1S_S8(5), IQ1S_S8(6), IQ1S_S8(7),
+                                             IQ1S_S8(8), IQ1S_S8(9), IQ1S_S8(10), IQ1S_S8(11), IQ1S_S8(12), IQ1S_S8(13), IQ1S_S8(14), IQ1S_S8(15));
+    const __m512i lut_c2 = _mm512_setr_epi32(IQ1S_C2(0), IQ1S_C2(1), IQ1S_C2(2), IQ1S_C2(3), IQ1S_C2(4), IQ1S_C2(5), IQ1S_C2(6), IQ1S_C2(7),
+                                             IQ1S_C2(8), IQ1S_C2(9), IQ1S_C2(10), IQ1S_C2(11), IQ1S_C2(12), IQ1S_C2(13), IQ1S_C2(14), IQ1S_C2(15));
+#undef IQ1S_S8
+#undef IQ1S_C2
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += DS_QK, b++) {
         _mm_prefetch((const char *)b + DS_PF_IQ, _MM_HINT_T0);
-        const __m128i qhv = _mm_loadu_si128((const __m128i *)b->qh);
-        const __m512i qhw = _mm512_permutexvar_epi16(g4, _mm512_castsi128_si512(qhv));
-        const __m512i idx = _mm512_or_si512(_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)b->qs)),
-            _mm512_slli_epi16(_mm512_and_si512(_mm512_srlv_epi16(qhw, sh3), _mm512_set1_epi16(7)), 8));
-        const __m256i q32 = _mm256_cvtepu16_epi32(qhv);
-        const __m256i s = _mm256_add_epi32(_mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(q32, 12), _mm256_set1_epi32(7)), 1),
-                                           _mm256_set1_epi32(1));
-        const __m256i c2 = _mm256_mullo_epi32(s, _mm256_sub_epi32(_mm256_set1_epi32(-7), _mm256_slli_epi32(_mm256_srli_epi32(q32, 15), 1)));
-        const __m512i CV = _mm512_castsi256_si512(_mm256_or_si256(_mm256_slli_epi32(s, 3), _mm256_slli_epi32(c2, 16)));
-        __m512i iacc[GMAX];
-        for (int g = 0; g < G; g++) iacc[g] = _mm512_setzero_si512();
-        for (int j = 0; j < 4; j++) {
-            const __m512i u = _mm512_add_epi8(_mm512_i32gather_epi64(_mm256_cvtepu16_epi32(_mm512_extracti32x4_epi32(idx, j)),
-                                                                     (const void *)iq1s_grid, 8), one);
-            const __m512i cv = _mm512_permutexvar_epi32(lanes8_2(2 * j, 2 * j + 1), CV);
+        /* grid indices of the 32 groups as dwords (groups 0-15, 16-31), scales, shift coefficients */
+        const __m512i q32 = _mm512_castsi256_si512(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)b->qh)));
+        __m512i I[2];
+        for (int h = 0; h < 2; h++) {
+            const __m512i qd = _mm512_permutexvar_epi32(_mm512_add_epi32(gq, _mm512_set1_epi32(4 * h)), q32);
+            /* field l of the qh word (bits 3l..3l+2) to bits 8-10: rotate left by 8 - 3l (l = 3: by 31) */
+            I[h] = _mm512_ternarylogic_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(b->qs + 16 * h))),
+                                             _mm512_rolv_epi32(qd, rl3), m700, 0xF8);
+        }
+        /* qh bits 12-15 (scale, sign of delta) -> 8 (2s + 1) and (+-1 - 8) (2s + 1) by table */
+        const __m512i top = _mm512_srli_epi32(q32, 12);
+        const __m512i S8 = _mm512_permutexvar_epi32(top, lut_s8);
+        const __m256i C2 = _mm512_castsi512_si256(_mm512_permutexvar_epi32(top, lut_c2));
+        __m512i iacc[GMAX], iac2[GMAX];
+        __m256i dacc[GMAX];
+        for (int g = 0; g < G; g++) {
+            iacc[g] = iac2[g] = _mm512_setzero_si512();
+            dacc[g] = _mm256_dpwssd_epi32(_mm256_setzero_si256(), _mm256_load_si256((const __m256i *)(S32[g] + i / 32)), C2);
+        }
+        /* two accumulator chains: the vpdpwssd latency, not the gather, bounds one chain */
+        for (int j = 0; j < 4; j += 2) {
+            const __m512i u0 = _mm512_i32gather_epi64(_mm512_castsi512_si256(I[j >> 1]), (const void *)iq1s_gridu, 8);
+            const __m512i u1 = _mm512_i32gather_epi64(_mm512_extracti64x4_epi64(I[j >> 1], 1), (const void *)iq1s_gridu, 8);
+            const __m512i cv0 = _mm512_permutexvar_epi32(sel[j], S8), cv1 = _mm512_permutexvar_epi32(sel[j + 1], S8);
             for (int g = 0; g < G; g++) {
-                const __m512i dp = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u, _mm512_loadu_si512((const void *)(XQ[g] + i + 64 * j)));
-                const __m512i pr = _mm512_mask_blend_epi16(0xAAAAAAAAu, dp, _mm512_load_si512((const void *)(S4[g] + (i + 64 * j) / 4)));
-                iacc[g] = _mm512_dpwssd_epi32(iacc[g], pr, cv);
+                iacc[g] = _mm512_dpwssd_epi32(iacc[g], _mm512_dpbusd_epi32(_mm512_setzero_si512(), u0,
+                                              _mm512_loadu_si512((const void *)(XQ[g] + i + 64 * j))), cv0);
+                iac2[g] = _mm512_dpwssd_epi32(iac2[g], _mm512_dpbusd_epi32(_mm512_setzero_si512(), u1,
+                                              _mm512_loadu_si512((const void *)(XQ[g] + i + 64 * j + 64))), cv1);
             }
         }
         const float d = h2f(b->d);
         for (int g = 0; g < G; g++)
-            facc[g] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(iacc[g]), _mm512_set1_ps(d * DX[g][i / DS_QK] * 0.125f), facc[g]);
+            facc[g] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(_mm512_add_epi32(iacc[g], iac2[g]), _mm512_zextsi256_si512(dacc[g]))),
+                                      _mm512_set1_ps(d * DX[g][i / DS_QK] * 0.125f), facc[g]);
     }
     for (int g = 0; g < G; g++) Y[g][o] = _mm512_reduce_add_ps(facc[g]);
+}
+
+/* the activation sum of every 32-block (int32, fits int16 for vpdpwssd), per call and token */
+static void iq1s_rows_q8_P(float *const *Y, const int8_t *const *XQ, const float *const *DX, int T,
+                           const void *W, int in, int o0, int o1)
+{
+    const size_t rb = ds_row_bytes(DS_IQ1_S, in);
+    int32_t s32x[DS_MAXT][S32_MAXIN / 32] __attribute__((aligned(64)));
+    const int32_t *S32[DS_MAXT];
+    for (int t = 0; t < T; t++) {
+        for (int i = 0; i < in; i += 64) {
+            __m512i v = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_set1_epi8(1), _mm512_loadu_si512((const void *)(XQ[t] + i)));
+            v = _mm512_add_epi32(v, _mm512_shuffle_epi32(v, _MM_PERM_BADC));
+            v = _mm512_add_epi32(v, _mm512_shuffle_epi32(v, _MM_PERM_CDAB));
+            v = _mm512_add_epi32(v, _mm512_shuffle_i32x4(v, v, _MM_SHUFFLE(2, 3, 0, 1)));
+            s32x[t][i / 32] = _mm512_cvtsi512_si32(v);
+            s32x[t][i / 32 + 1] = _mm_cvtsi128_si32(_mm512_extracti32x4_epi32(v, 2));
+        }
+        S32[t] = s32x[t];
+    }
+    for (int o = o0; o < o1; o++) {
+        const BIQ1S *r = (const BIQ1S *)((const unsigned char *)W + (size_t)o * rb);
+        for (int t = 0; t < T; t += GMAX) {
+            const int G = T - t < GMAX ? T - t : GMAX;
+            GDISPATCH(iq1s_row_q8_g, Y + t, XQ + t, DX + t, S32 + t, r, in, o);
+        }
+    }
 }
 
 /* Q5_K: unsigned 5-bit codes by vpdpbusd (|dp| <= 4*31*128 fits int16), the 6-bit scales and
@@ -1493,7 +1550,6 @@ AI void q5k_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *cons
     for (int g = 0; g < G; g++) Y[g][o] = _mm512_reduce_add_ps(facc[g]);
 }
 
-DEF_ROWS_Q8_S4_P(iq1s_rows_q8_P, iq1s_row_q8_g, BIQ1S, DS_IQ1_S)
 DEF_ROWS_Q8_S4_P(q5k_rows_q8_P, q5k_row_q8_g, BQ5K, DS_Q5_K)
 #endif /* DS_VNNI */
 
@@ -1521,7 +1577,7 @@ void ds_rows_q8_P(int t, float *const *Y, const int8_t *const *XQ, const float *
     if (t == DS_IQ2_S) { iq2s_rows_q8_P(Y, XQ, DX, T, W, in, o0, o1); return; }
     if (t == DS_IQ3_S) { iq3s_rows_q8_P(Y, XQ, DX, T, W, in, o0, o1); return; }
     if (t == DS_MXFP4) { mxfp4_rows_q8_P(Y, XQ, DX, T, W, in, o0, o1); return; }
-    if (t == DS_IQ1_S && in <= S4_MAXIN) { iq1s_rows_q8_P(Y, XQ, DX, T, W, in, o0, o1); return; }
+    if (t == DS_IQ1_S && in <= S32_MAXIN) { iq1s_rows_q8_P(Y, XQ, DX, T, W, in, o0, o1); return; }
     if (t == DS_Q5_K && in <= S4_MAXIN) { q5k_rows_q8_P(Y, XQ, DX, T, W, in, o0, o1); return; }
 #endif
     (void)t; (void)Y; (void)XQ; (void)DX; (void)T; (void)W; (void)in; (void)o0; (void)o1;
