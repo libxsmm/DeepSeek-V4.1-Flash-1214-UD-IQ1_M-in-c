@@ -6,3 +6,5 @@ work/runs/
 tests/fixtures/*.gguf
 __pycache__/
 work/ref/
+work/snap-*/
+work/HOLD
