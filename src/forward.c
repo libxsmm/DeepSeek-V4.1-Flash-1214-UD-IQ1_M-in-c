@@ -45,7 +45,8 @@ const char *const ds_prof_name[DSP_N] = {
     "attention", "wo_a/wo_b", "ffn mix+norm", "router", "experts+shared up", "experts down", "lm_head"
 };
 
-#define AK 32            /* keys per attention task chunk */
+#define AK 32            /* keys per attention task chunk at most (DS_AK: 8..32) */
+#define AKMIN 8
 #define HB 8             /* q heads per attention task (at most: fewer when tasks < threads) */
 #define PB 8             /* gate/up pairs per item */
 enum { GA_PROJ, GA_IQ, GA_O, GA_OA, GA_AO, GA_RL, GA_ACT, GA_Y, GA_EKV, NGATH };
@@ -116,7 +117,7 @@ DsState *ds_state_new_slack(const DsModel *m, int ctx, int swa_slack)
     s->slack = swa_slack;
     s->cap = m->swa + (swa_slack > DS_MAXT ? swa_slack : DS_MAXT);
     if (s->cap > ctx + DS_MAXT) s->cap = ctx + DS_MAXT;
-    s->maxck = (m->swa + m->topk + AK - 1) / AK + 1;
+    s->maxck = (m->swa + m->topk + AKMIN - 1) / AKMIN + 1;
     s->toks = (int *)calloc((size_t)ctx + DS_MAXT, sizeof(int));
     s->logits = (float *)ds_alloc_node(sizeof(float) * (size_t)m->nv, -1);
     TokStride *ts = &s->ts;
@@ -390,7 +391,7 @@ static void engram_ids(const DsModel *m, const int *toks, int p, int e, uint32_t
 
 /* int8 activations: q8_tr for the trunk (attention, shared expert, engram, lm_head), q8_ex for the
  * routed experts; q8_mode when either needs the quantized FFN / attention input */
-static int q8_mode = -1, q8_tr, q8_ex, nfold, qpriv, iq_cost, mixdef;
+static int q8_mode = -1, q8_tr, q8_ex, nfold, qpriv, iq_cost, mixdef, ak = AK;
 #define DS_QLMAX 2048
 enum { TQ_PROJ = 2, TQ_QB = 4, TQ_WOA = 8, TQ_WOB = 16, TQ_SH = 32, TQ_HEAD = 64, TQ_ENG = 128, TQ_ALL = 254 };
 
@@ -570,6 +571,8 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
         /* DS_MIXDEF=0: hyper-connection mix partials by the chunk owners of each group (every group
          * reads all of fn) instead of spread over all threads during the next GEMV phase */
         mixdef = ds_push && !(getenv("DS_MIXDEF") && atoi(getenv("DS_MIXDEF")) == 0);
+        if (getenv("DS_AK")) ak = atoi(getenv("DS_AK"));
+        ak = ak < AKMIN ? AKMIN : ak > AK ? AK : ak;
         iq_cost = getenv("DS_IQ_COST") ? atoi(getenv("DS_IQ_COST")) : 180;   /* GNR sweep 100..350 */
     }
     for (int t = 0; t < T; t++) s->toks[pos + t] = tok[t];
@@ -935,7 +938,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 const int p = pos + t;
                 nw[t] = blk ? (pos < m->swa ? pos : m->swa) : p + 1 < m->swa ? p + 1 : m->swa;
                 nk[t] = nw[t] + (blk ? T : r ? b->nsel[t] : 0);
-                ckn[t] = (nk[t] + AK - 1) / AK;
+                ckn[t] = (nk[t] + ak - 1) / ak;
                 nckt += ckn[t];
             }
             int hbs = HB;
@@ -952,7 +955,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                         while (x >= off[t + 1]) t++;
                         const int rem = x - off[t], hb = rem / ckn[t], ck = rem % ckn[t], p = pos + t;
                         const int ha = hb * hbs, hz = ha + hbs < nhg ? ha + hbs : nhg;
-                        const int k0 = ck * AK, k1 = k0 + AK < nk[t] ? k0 + AK : nk[t];
+                        const int k0 = ck * ak, k1 = k0 + ak < nk[t] ? k0 + ak : nk[t];
                         const float *kp[AK];
                         for (int k = k0; k < k1; k++)
                             kp[k - k0] = blk ? (k < nw[t] ? win + (size_t)((pos - nw[t] + k) % cap) * D : bt[k - nw[t]].kb)
