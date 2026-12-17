@@ -487,6 +487,21 @@ static void reps(ptrdiff_t *rp, const DsState *s, size_t bo)
         rp[h] = *(char *const *)((const char *)&s->gb[h] + bo) - *(char *const *)((const char *)&s->gb[0] + bo);
 }
 
+/* after a group barrier: floats [lo, hi) of base[t] to the other replicas, whole cache lines split
+ * over the group's threads (per-item pushes of a few floats false-share lines across sockets) */
+static void group_push(const Me *me, const ptrdiff_t *rp, int g, float *const *base, int T, int lo, int hi)
+{
+    for (int t = 0; t < T; t++) {
+        const uintptr_t a = (uintptr_t)(base[t] + lo), e = (uintptr_t)(base[t] + hi), l0 = a & ~(uintptr_t)63;
+        const long nl = (long)((e - l0 + 63) / 64), c0 = nl * me->r / me->n, c1 = nl * (me->r + 1) / me->n;
+        if (c0 >= c1) continue;
+        uintptr_t p = l0 + 64 * (uintptr_t)c0, z = l0 + 64 * (uintptr_t)c1;
+        if (p < a) p = a;
+        if (z > e) z = e;
+        push_rows(rp, g, (const void *)p, z - p);
+    }
+}
+
 static void gather_a(DsState *s, int k, int ns, const size_t *boff, const int *const *lo, const int *const *hi,
                      const int *nseg, const int *stride, uint64_t seq, uint64_t target, const Me *me)
 {
@@ -1111,9 +1126,14 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                         for (int c = i0 / CH; c < (i0 + sw) / CH; c++)
                             ds_quant_x(bt[t].oq + (size_t)h * D + c * CH, bt[t].doq + ((size_t)h * D + c * CH) / CH, oh + c * CH, CH);
                         push_rows(rp_oq, g, bt[t].oq + (size_t)h * D + i0, (size_t)sw);
-                        push_rows(rp_doq, g, bt[t].doq + ((size_t)h * D + i0) / CH, sizeof(float) * (size_t)(sw / CH));
                     }
                 }
+            if ((q8_tr & TQ_WOA) && D % CH == 0 && ds_push) {
+                float *dq[DS_MAXT];
+                for (int t = 0; t < T; t++) dq[t] = bt[t].doq;
+                SYNC(DSP_ATTN);
+                group_push(&me, rp_doq, g, dq, T, m->h0[g] * D / CH, m->h1[g] * D / CH);
+            }
             {
                 /* the int8 copy travels as float units (4 values each), its scales per 256 */
                 int q4lo[DS_MAXG], q4hi[DS_MAXG], qslo[DS_MAXG], qshi[DS_MAXG];
@@ -1222,9 +1242,14 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                         for (int t = 0; t < T; t++) {
                             float *d = bt[t].rl + (size_t)(nlo[g] + e) * rkc + kc;
                             *d = ds_dotf(bt[t].xn + (size_t)kc * KC, w, KC);
-                            push_rows(rp_rl, g, d, sizeof(float));
                         }
                     }
+                if (ds_push) {
+                    float *rl[DS_MAXT];
+                    for (int t = 0; t < T; t++) rl[t] = bt[t].rl;
+                    SYNC(DSP_ROUTER);
+                    group_push(&me, rp_rl, g, rl, T, nlo[g] * rkc, nhi[g] * rkc);
+                }
                 if (T == 1 && ds_pfw) {
                     /* the shared expert pairs this thread will own (the item split depends on the
                      * number of selected experts only, K for one token) */
