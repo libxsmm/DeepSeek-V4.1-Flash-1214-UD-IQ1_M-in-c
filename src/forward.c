@@ -279,6 +279,41 @@ static void mix_part(const float *fn, int fin, const float *xs, int c, float *mi
     ssp[c] = dotf(x, x, CH);
 }
 
+/* hc_post of chunk [i0, i0 + CH) of every copy: xs_k = post_k * out + sum_j comb_jk xs_j */
+static void hc_post_chunk(float *xs, const float *out, int E, int i0, const float *post, const float *comb)
+{
+    for (int i = 0; i < CH; i++) {
+        float rr[DS_HC], nv[DS_HC];
+        for (int h = 0; h < DS_HC; h++) rr[h] = xs[(size_t)h * E + i0 + i];
+        for (int k = 0; k < DS_HC; k++) {
+            float a = post[k] * out[i];
+            for (int j = 0; j < DS_HC; j++) a += comb[j * DS_HC + k] * rr[j];
+            nv[k] = a;
+        }
+        for (int h = 0; h < DS_HC; h++) xs[(size_t)h * E + i0 + i] = nv[h];
+    }
+}
+
+/* chunk c of the copies collapsed with pre (NULL: copy 0) into xx, and its |xx|^2 partial; with wn
+ * (norm folding) also xn = xx * wn and its int8 copy, the 1/rms going onto the GEMV outputs */
+static void collapse_chunk(GBuf *v, int E, int c, const float *pre, const float *wn, int q8)
+{
+    const int i0 = c * CH;
+    float *xx = v->xx + i0;
+    const float *xs = v->xs;
+    if (!pre) memcpy(xx, xs + i0, sizeof(float) * CH);
+    else for (int i = 0; i < CH; i++) {
+        float a = 0.0f;
+        for (int h = 0; h < DS_HC; h++) a += pre[h] * xs[(size_t)h * E + i0 + i];
+        xx[i] = a;
+    }
+    v->stE[c] = dotf(xx, xx, CH);
+    if (wn) {
+        for (int i = 0; i < CH; i++) v->xn[i0 + i] = xx[i] * wn[i0 + i];
+        if (q8) ds_quant_x(v->xnq + i0, v->dxn + c, v->xn + i0, CH);
+    }
+}
+
 /* the k best (score desc, index asc) of sc[0..n) into out, ascending index */
 static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
 static inline int better(const float *sc, int a, int b) { return sc[a] > sc[b] || (sc[a] == sc[b] && a < b); }
@@ -339,7 +374,8 @@ static void engram_ids(const DsModel *m, const int *toks, int p, int e, uint32_t
 
 /* int8 activations: q8_tr for the trunk (attention, shared expert, engram, lm_head), q8_ex for the
  * routed experts; q8_mode when either needs the quantized FFN / attention input */
-static int q8_mode = -1, q8_tr, q8_ex;
+static int q8_mode = -1, q8_tr, q8_ex, nfold, qpriv;
+#define DS_QLMAX 2048
 enum { TQ_PROJ = 2, TQ_QB = 4, TQ_WOA = 8, TQ_WOB = 16, TQ_SH = 32, TQ_HEAD = 64, TQ_ENG = 128, TQ_ALL = 254 };
 
 /* INK-style per-phase profiler */
@@ -431,9 +467,10 @@ void ds_gather_v(DsFlag *flag, DsFlag *arrive, uint64_t target, const DsGSeg *sg
     gsync(me);
 }
 
-/* SwiGLU of pair rows [2 f0, 2 f1) (local) of expert e for T tokens: A[t][lo + f] (pairs interleaved) */
+/* SwiGLU of pair rows [2 f0, 2 f1) (local) of expert e for T tokens: A[t][lo + f] (pairs interleaved);
+ * the projections times sc[t] (the folded 1/rms) before the activation */
 static void pair_act(const DsMat *w, int e, int g, int f0, int f1, int T, const float *const *X, const int8_t *const *XQ,
-                     const float *const *XD, float *const *A, float c)
+                     const float *const *XD, float *const *A, const float *sc, float c)
 {
     float buf[DS_MAXT][64];
     const int nr = ds_mat_rows(w, g);
@@ -444,6 +481,9 @@ static void pair_act(const DsMat *w, int e, int g, int f0, int f1, int T, const 
         for (int t = 0; t < T; t++) Y[t] = buf[t];
         if (XQ) ds_rows_q8_P(w->type, Y, XQ, XD, T, W, w->in, 0, 2 * (fb - fa));
         else ds_rows_P(w->type, Y, X, T, W, w->in, 0, 2 * (fb - fa));
+        for (int t = 0; t < T; t++)
+            if (sc[t] != 1.0f)
+                for (int f = 0; f < 2 * (fb - fa); f++) buf[t][f] *= sc[t];
         for (int t = 0; t < T; t++)
             for (int f = fa; f < fb; f++) {
                 const float gt = fminf(buf[t][2 * (f - fa)], c), u = fminf(fmaxf(buf[t][2 * (f - fa) + 1], -c), c);
@@ -469,6 +509,10 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
         q8_ex = all && !(getenv("DS_EXPERT_Q8") && atoi(getenv("DS_EXPERT_Q8")) == 0);
         q8_mode = q8_tr || q8_ex;
         ds_sync_off = getenv("DS_SYNC_OFF") && atoi(getenv("DS_SYNC_OFF")) > 0;
+        /* DS_NORM_FOLD=0: separate norm passes (one barrier more each) instead of 1/rms on the outputs */
+        nfold = !(getenv("DS_NORM_FOLD") && atoi(getenv("DS_NORM_FOLD")) == 0);
+        /* DS_QR_PRIV=0: q_a normed once per token, a barrier before q_b */
+        qpriv = m->QL <= DS_QLMAX && !(getenv("DS_QR_PRIV") && atoi(getenv("DS_QR_PRIV")) == 0);
     }
     for (int t = 0; t < T; t++) s->toks[pos + t] = tok[t];
     int tapi[DS_MAXL];
@@ -505,7 +549,9 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
         const int tid = ds_tid();
         const Me me = { ds_g.grp[tid], ds_g.rank[tid], ds_g.nth[ds_g.grp[tid]] };
         const int g = me.g;
-        int narr = 0;
+        int narr = 0, xx_pre = 0;
+        static __thread float qrl[DS_MAXT][DS_QLMAX] __attribute__((aligned(64))), dqrl[DS_MAXT][DS_QLMAX / CH];
+        static __thread int8_t qrql[DS_MAXT][DS_QLMAX] __attribute__((aligned(64)));
         GBuf bt[DS_MAXT];
         for (int t = 0; t < T; t++) bt[t] = tview(s, g, t);
         const GBuf *b = &bt[0];              /* the token-independent buffers */
@@ -605,29 +651,27 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             /* ---- attention mix (every thread), collapse with the previous pre-mix, norm partials */
             for (int t = 0; t < T; t++)
                 hc_coef(m, bt[t].mixp, bt[t].ssp, nfc, P(l->hc_attn_scale), P(l->hc_attn_base), pre_a[t], post_a[t], comb_a[t]);
-            for (int x = 0; x < T * nch; x++)
-                if (own(x, T * nch, &me)) {
-                    const int t = x / nch, c = x % nch, i0 = c * CH;
-                    const float *xs = bt[t].xs;
-                    float *xx = bt[t].xx + i0;
-                    if (il == 0) memcpy(xx, xs + i0, sizeof(float) * CH);
-                    else for (int i = 0; i < CH; i++) {
-                        float a = 0.0f;
-                        for (int h = 0; h < DS_HC; h++) a += pre_prev[t][h] * xs[(size_t)h * E + i0 + i];
-                        xx[i] = a;
+            if (!xx_pre) {
+                for (int x = 0; x < T * nch; x++)
+                    if (own(x, T * nch, &me)) {
+                        const int t = x / nch, c = x % nch;
+                        collapse_chunk(&bt[t], E, c, il == 0 ? NULL : pre_prev[t], nfold ? P(l->attn_norm) : NULL, q8_mode);
                     }
-                    bt[t].stE[c] = dotf(xx, xx, CH);
-                }
-            SYNC(DSP_MIX);
-            for (int x = 0; x < T * nch; x++)
-                if (own(x, T * nch, &me)) {
-                    const int t = x / nch, c = x % nch, i0 = c * CH;
-                    const float iv = 1.0f / sqrtf(red(bt[t].stE, 0, nch) / (float)E + m->eps);
-                    const float *wn = P(l->attn_norm);
-                    for (int i = i0; i < i0 + CH; i++) bt[t].xn[i] = bt[t].xx[i] * iv * wn[i];
-                    if (q8_mode) ds_quant_x(bt[t].xnq + i0, bt[t].dxn + c, bt[t].xn + i0, CH);
-                }
-            SYNC(DSP_MIX);
+                SYNC(DSP_MIX);
+            }
+            float ivn[DS_MAXT];
+            for (int t = 0; t < T; t++) ivn[t] = nfold ? 1.0f / sqrtf(red(bt[t].stE, 0, nch) / (float)E + m->eps) : 1.0f;
+            if (!nfold) {
+                for (int x = 0; x < T * nch; x++)
+                    if (own(x, T * nch, &me)) {
+                        const int t = x / nch, c = x % nch, i0 = c * CH;
+                        const float iv = 1.0f / sqrtf(red(bt[t].stE, 0, nch) / (float)E + m->eps);
+                        const float *wn = P(l->attn_norm);
+                        for (int i = i0; i < i0 + CH; i++) bt[t].xn[i] = bt[t].xx[i] * iv * wn[i];
+                        if (q8_mode) ds_quant_x(bt[t].xnq + i0, bt[t].dxn + c, bt[t].xn + i0, CH);
+                    }
+                SYNC(DSP_MIX);
+            }
             /* ---- q_a, kv, compressor and indexer-weight projections (row slices) */
             {
                 const float *X[DS_MAXT], *XD[DS_MAXT];
@@ -640,13 +684,13 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
 #define XQS(w, part) ((q8_tr & (part)) && ds_have_q8((w).type) ? XQ : NULL)
                 Job jb[5];
                 int nj = 0;
-                jb[nj++] = (Job){ &l->wq_a, 0, X, XQS(l->wq_a, TQ_PROJ), XD, Y[0], NULL };
-                jb[nj++] = (Job){ &l->wkv, 0, X, XQS(l->wkv, TQ_PROJ), XD, Y[1], NULL };
+                jb[nj++] = (Job){ &l->wq_a, 0, X, XQS(l->wq_a, TQ_PROJ), XD, Y[0], ivn };
+                jb[nj++] = (Job){ &l->wkv, 0, X, XQS(l->wkv, TQ_PROJ), XD, Y[1], ivn };
                 if (l->kv_src == il) {
-                    jb[nj++] = (Job){ &l->cwkv, 0, X, XQS(l->cwkv, TQ_PROJ), XD, Y[2], NULL };
-                    if (r > 1) jb[nj++] = (Job){ &l->cwgate, 0, X, XQS(l->cwgate, TQ_PROJ), XD, Y[3], NULL };
+                    jb[nj++] = (Job){ &l->cwkv, 0, X, XQS(l->cwkv, TQ_PROJ), XD, Y[2], ivn };
+                    if (r > 1) jb[nj++] = (Job){ &l->cwgate, 0, X, XQS(l->cwgate, TQ_PROJ), XD, Y[3], ivn };
                 }
-                if (l->topk_src == il) jb[nj++] = (Job){ &l->iproj, 0, X, XQS(l->iproj, TQ_PROJ), XD, Y[4], NULL };
+                if (l->topk_src == il) jb[nj++] = (Job){ &l->iproj, 0, X, XQS(l->iproj, TQ_PROJ), XD, Y[4], ivn };
                 ds_run_jobs(jb, nj, T, &me);
                 size_t bo[5];
                 const int *lo_[5], *hi_[5];
@@ -671,9 +715,11 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                     const int t = x / 2, p = pos + t;
                     GBuf *v = &bt[t];
                     if (x % 2 == 0) {
-                        rmsnorm(v->qr, v->qa, P(l->q_norm), QL, m->eps);
-                        if (q8_tr & TQ_QB)
-                            for (int c = 0; c < QL / CH; c++) ds_quant_x(v->qrq + c * CH, v->dqr + c, v->qr + c * CH, CH);
+                        if (!qpriv) {
+                            rmsnorm(v->qr, v->qa, P(l->q_norm), QL, m->eps);
+                            if (q8_tr & TQ_QB)
+                                for (int c = 0; c < QL / CH; c++) ds_quant_x(v->qrq + c * CH, v->dqr + c, v->qr + c * CH, CH);
+                        }
                     } else {
                         float *kr = blk ? v->kb : win + (size_t)(p % cap) * D;
                         rmsnorm(kr, v->kvr, P(l->kv_norm), D, m->eps);
@@ -724,13 +770,21 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                         rope_tail(cr, D, NR2, p + 1 - r, fr, 1.0f);
                     }
             }
-            SYNC(DSP_QKV);
-            /* ---- q_b of this group's heads, the indexer queries (row slices) */
+            if (!qpriv) SYNC(DSP_QKV);
+            /* ---- q_b of this group's heads, the indexer queries (row slices); with qpriv every
+             * thread norms (and quantizes) q_a itself instead of a barrier after one thread did */
             {
                 const float *X[DS_MAXT], *XD[DS_MAXT];
                 const int8_t *XQ[DS_MAXT];
                 float *Y[2][DS_MAXT];
                 for (int t = 0; t < T; t++) { X[t] = bt[t].qr; XQ[t] = bt[t].qrq; XD[t] = bt[t].dqr; Y[0][t] = bt[t].q; Y[1][t] = bt[t].iq; }
+                if (qpriv)
+                    for (int t = 0; t < T; t++) {
+                        rmsnorm(qrl[t], bt[t].qa, P(l->q_norm), QL, m->eps);
+                        if (q8_tr & TQ_QB)
+                            for (int c = 0; c < QL / CH; c++) ds_quant_x(qrql[t] + c * CH, dqrl[t] + c, qrl[t] + c * CH, CH);
+                        X[t] = qrl[t]; XQ[t] = qrql[t]; XD[t] = dqrl[t];
+                    }
                 Job jb[2] = { { &l->wq_b, 0, X, XQS(l->wq_b, TQ_QB), XD, Y[0], NULL }, { &l->iwq, 0, X, XQS(l->iwq, TQ_QB), XD, Y[1], NULL } };
                 const int idx = l->topk_src == il;
                 ds_run_jobs(jb, idx ? 2 : 1, T, &me);
@@ -929,54 +983,31 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 const int *lo_[1] = { elo }, *hi_[1] = { ehi }, ns_[1] = { T }, st_[1] = { (int)s->ts.ao };
                 GATHERV(DSP_WO, GA_AO, 1, bo, lo_, hi_, ns_, st_);
             }
-            /* ---- hc_post of the attention output; the FFN mix partials of the new stream */
+            /* ---- hc_post of the attention output, by chunk owner: the FFN mix partials of the new
+             * stream's four copies of the chunk and its collapse with this layer's attention pre-mix */
             for (int x = 0; x < T * nch; x++)
                 if (own(x, T * nch, &me)) {
                     const int t = x / nch, c = x % nch, i0 = c * CH;
-                    float *xs = bt[t].xs;
-                    const float *ao = bt[t].ao + i0;
-                    for (int i = 0; i < CH; i++) {
-                        float rr[DS_HC], nv[DS_HC];
-                        for (int h = 0; h < DS_HC; h++) rr[h] = xs[(size_t)h * E + i0 + i];
-                        for (int k = 0; k < DS_HC; k++) {
-                            float a = post_a[t][k] * ao[i];
-                            for (int j = 0; j < DS_HC; j++) a += comb_a[t][j * DS_HC + k] * rr[j];
-                            nv[k] = a;
-                        }
-                        for (int h = 0; h < DS_HC; h++) xs[(size_t)h * E + i0 + i] = nv[h];
-                    }
-                }
-            SYNC(DSP_FMIX);
-            for (int x = 0; x < T * nfc; x++)
-                if (own(x, T * nfc, &me)) {
-                    const int t = x / nfc, c = x % nfc;
-                    mix_part(P(l->hc_ffn_fn), DS_HC * E, bt[t].xs, c, bt[t].mixp, bt[t].ssp);
+                    hc_post_chunk(bt[t].xs, bt[t].ao + i0, E, i0, post_a[t], comb_a[t]);
+                    for (int h = 0; h < DS_HC; h++) mix_part(P(l->hc_ffn_fn), DS_HC * E, bt[t].xs, h * nch + c, bt[t].mixp, bt[t].ssp);
+                    collapse_chunk(&bt[t], E, c, pre_a[t], nfold ? P(l->ffn_norm) : NULL, q8_mode);
                 }
             SYNC(DSP_FMIX);
             for (int t = 0; t < T; t++)
                 hc_coef(m, bt[t].mixp, bt[t].ssp, nfc, P(l->hc_ffn_scale), P(l->hc_ffn_base), pre_f[t], post_f[t], comb_f[t]);
-            for (int x = 0; x < T * nch; x++)
-                if (own(x, T * nch, &me)) {
-                    const int t = x / nch, c = x % nch, i0 = c * CH;
-                    const float *xs = bt[t].xs;
-                    float *xx = bt[t].xx + i0;
-                    for (int i = 0; i < CH; i++) {
-                        float a = 0.0f;
-                        for (int h = 0; h < DS_HC; h++) a += pre_a[t][h] * xs[(size_t)h * E + i0 + i];
-                        xx[i] = a;
+            float ivf[DS_MAXT];
+            for (int t = 0; t < T; t++) ivf[t] = nfold ? 1.0f / sqrtf(red(bt[t].stE, 0, nch) / (float)E + m->eps) : 1.0f;
+            if (!nfold) {
+                for (int x = 0; x < T * nch; x++)
+                    if (own(x, T * nch, &me)) {
+                        const int t = x / nch, c = x % nch, i0 = c * CH;
+                        const float iv = 1.0f / sqrtf(red(bt[t].stE, 0, nch) / (float)E + m->eps);
+                        const float *wn = P(l->ffn_norm);
+                        for (int i = i0; i < i0 + CH; i++) bt[t].xn[i] = bt[t].xx[i] * iv * wn[i];
+                        if (q8_mode) ds_quant_x(bt[t].xnq + i0, bt[t].dxn + c, bt[t].xn + i0, CH);
                     }
-                    bt[t].stE[c] = dotf(xx, xx, CH);
-                }
-            SYNC(DSP_FMIX);
-            for (int x = 0; x < T * nch; x++)
-                if (own(x, T * nch, &me)) {
-                    const int t = x / nch, c = x % nch, i0 = c * CH;
-                    const float iv = 1.0f / sqrtf(red(bt[t].stE, 0, nch) / (float)E + m->eps);
-                    const float *wn = P(l->ffn_norm);
-                    for (int i = i0; i < i0 + CH; i++) bt[t].xn[i] = bt[t].xx[i] * iv * wn[i];
-                    if (q8_mode) ds_quant_x(bt[t].xnq + i0, bt[t].dxn + c, bt[t].xn + i0, CH);
-                }
-            SYNC(DSP_FMIX);
+                SYNC(DSP_FMIX);
+            }
             for (int t = 0; t < T; t++) memcpy(pre_prev[t], pre_f[t], sizeof pre_f[t]);
             /* ---- router logits (rows) and the shared expert's SwiGLU (pairs), slot K of act */
             const int eq = q8_ex && ds_have_q8(l->gate_up.type), sq = (q8_tr & TQ_SH) && ds_have_q8(l->sh_gu.type);
@@ -985,13 +1016,13 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 const int8_t *XQ[DS_MAXT];
                 float *Y[DS_MAXT], *A[DS_MAXT];
                 for (int t = 0; t < T; t++) { X[t] = bt[t].xn; XQ[t] = bt[t].xnq; XD[t] = bt[t].dxn; Y[t] = bt[t].rl; A[t] = bt[t].act + (size_t)K * F; }
-                Job jb[1] = { { &l->router, 0, X, NULL, XD, Y, NULL } };
+                Job jb[1] = { { &l->router, 0, X, NULL, XD, Y, ivf } };
                 ds_run_jobs(jb, 1, T, &me);
                 const int nf = fhi[g] - flo[g], nit = (nf + 31) / 32;
                 for (int x = 0; x < nit; x++)
                     if (own(x, nit, &me)) {
                         const int f0 = x * 32, f1 = f0 + 32 < nf ? f0 + 32 : nf;
-                        pair_act(&l->sh_gu, 0, g, f0, f1, T, X, sq ? XQ : NULL, XD, A, l->clamp_s);
+                        pair_act(&l->sh_gu, 0, g, f0, f1, T, X, sq ? XQ : NULL, XD, A, ivf, l->clamp_s);
                     }
                 int sflo[DS_MAXG], sfhi[DS_MAXG];
                 for (int h = 0; h < G; h++) { sflo[h] = K * F + flo[h]; sfhi[h] = K * F + fhi[h]; }
@@ -1041,12 +1072,13 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                         const int u = x / nfb, f0 = (x % nfb) * 32, f1 = f0 + 32 < nf ? f0 + 32 : nf;
                         const float *X[DS_MAXT], *XD[DS_MAXT];
                         const int8_t *XQ[DS_MAXT];
-                        float *A[DS_MAXT];
+                        float *A[DS_MAXT], scu[DS_MAXT];
                         for (int i = 0; i < un[u]; i++) {
                             const int t = ut[u][i];
                             X[i] = bt[t].xn; XQ[i] = bt[t].xnq; XD[i] = bt[t].dxn; A[i] = bt[t].act + (size_t)uk[u][i] * F;
+                            scu[i] = ivf[t];
                         }
-                        pair_act(&l->gate_up, ue[u], g, f0, f1, un[u], X, eq ? XQ : NULL, XD, A, l->clamp_e);
+                        pair_act(&l->gate_up, ue[u], g, f0, f1, un[u], X, eq ? XQ : NULL, XD, A, scu, l->clamp_e);
                     }
                 const size_t bo[1] = { OFF(act) };
                 const int *lo_[1] = { flo }, *hi_[1] = { fhi }, ns_[1] = { T * (K + 1) }, st_[1] = { F };
@@ -1106,65 +1138,46 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 const int *lo_[1] = { elo }, *hi_[1] = { ehi }, ns_[1] = { T }, st_[1] = { (int)s->ts.y };
                 GATHERV(DSP_EXP_DOWN, GA_Y, 1, bo, lo_, hi_, ns_, st_);
             }
-            /* ---- hc_post of the FFN output; the next layer's attention mix partials */
+            /* ---- hc_post of the FFN output, by chunk owner: the next layer's attention mix partials
+             * and its collapse with this pre-mix (or the final collapse) unless an engram comes first */
             const DsLayer *ln = il + 1 < m->L ? &m->layer[il + 1] : NULL;
+            xx_pre = !ln || ln->engram < 0;
             for (int x = 0; x < T * nch; x++)
                 if (own(x, T * nch, &me)) {
                     const int t = x / nch, c = x % nch, i0 = c * CH;
-                    float *xs = bt[t].xs;
-                    const float *yv = bt[t].y + i0;
-                    for (int i = 0; i < CH; i++) {
-                        float rr[DS_HC], nv[DS_HC];
-                        for (int h = 0; h < DS_HC; h++) rr[h] = xs[(size_t)h * E + i0 + i];
-                        for (int k = 0; k < DS_HC; k++) {
-                            float a = post_f[t][k] * yv[i];
-                            for (int j = 0; j < DS_HC; j++) a += comb_f[t][j * DS_HC + k] * rr[j];
-                            nv[k] = a;
-                        }
-                        for (int h = 0; h < DS_HC; h++) xs[(size_t)h * E + i0 + i] = nv[h];
+                    hc_post_chunk(bt[t].xs, bt[t].y + i0, E, i0, post_f[t], comb_f[t]);
+                    if (xx_pre) {
+                        if (ln)
+                            for (int h = 0; h < DS_HC; h++) mix_part(P(ln->hc_attn_fn), DS_HC * E, bt[t].xs, h * nch + c, bt[t].mixp, bt[t].ssp);
+                        collapse_chunk(&bt[t], E, c, pre_f[t], nfold ? (ln ? P(ln->attn_norm) : P(m->out_norm)) : NULL, q8_mode);
                     }
                 }
-            SYNC(DSP_EXP_DOWN);
-            if (ln && ln->engram < 0)
-                for (int x = 0; x < T * nfc; x++)
-                    if (own(x, T * nfc, &me)) {
-                        const int t = x / nfc, c = x % nfc;
-                        mix_part(P(ln->hc_attn_fn), DS_HC * E, bt[t].xs, c, bt[t].mixp, bt[t].ssp);
-                    }
             SYNC(DSP_EXP_DOWN);
         }
-        /* ---- collapse with the last pre-mix, final norm, lm_head rows into the logits */
-        for (int x = 0; x < T * nch; x++)
-            if (own(x, T * nch, &me)) {
-                const int t = x / nch, c = x % nch, i0 = c * CH;
-                const float *xs = bt[t].xs;
-                float *xx = bt[t].xx + i0;
-                for (int i = 0; i < CH; i++) {
-                    float a = 0.0f;
-                    for (int h = 0; h < DS_HC; h++) a += pre_prev[t][h] * xs[(size_t)h * E + i0 + i];
-                    xx[i] = a;
+        /* ---- final norm (the collapse with the last pre-mix came with the last hc_post), lm_head */
+        float ivo[DS_MAXT];
+        for (int t = 0; t < T; t++) ivo[t] = nfold ? 1.0f / sqrtf(red(bt[t].stE, 0, nch) / (float)E + m->eps) : 1.0f;
+        if (!nfold) {
+            for (int x = 0; x < T * nch; x++)
+                if (own(x, T * nch, &me)) {
+                    const int t = x / nch, c = x % nch, i0 = c * CH;
+                    const float iv = 1.0f / sqrtf(red(bt[t].stE, 0, nch) / (float)E + m->eps);
+                    const float *wn = P(m->out_norm);
+                    for (int i = i0; i < i0 + CH; i++) bt[t].xn[i] = bt[t].xx[i] * iv * wn[i];
+                    if (q8_mode) ds_quant_x(bt[t].xnq + i0, bt[t].dxn + c, bt[t].xn + i0, CH);
                 }
-                bt[t].stE[c] = dotf(xx, xx, CH);
-            }
-        SYNC(DSP_HEAD);
-        for (int x = 0; x < T * nch; x++)
-            if (own(x, T * nch, &me)) {
-                const int t = x / nch, c = x % nch, i0 = c * CH;
-                const float iv = 1.0f / sqrtf(red(bt[t].stE, 0, nch) / (float)E + m->eps);
-                const float *wn = P(m->out_norm);
-                for (int i = i0; i < i0 + CH; i++) bt[t].xn[i] = bt[t].xx[i] * iv * wn[i];
-                if (q8_mode) ds_quant_x(bt[t].xnq + i0, bt[t].dxn + c, bt[t].xn + i0, CH);
-            }
-        SYNC(DSP_HEAD);
+            SYNC(DSP_HEAD);
+        }
         {
             int wt_[DS_MAXT], nw_ = 0;
-            for (int t = 0; t < T; t++) if (lrow && lrow[t]) wt_[nw_++] = t;
+            float sw_[DS_MAXT];
+            for (int t = 0; t < T; t++) if (lrow && lrow[t]) { sw_[nw_] = ivo[t]; wt_[nw_++] = t; }
             if (nw_ > 0) {
                 const float *X[DS_MAXT], *XD[DS_MAXT];
                 const int8_t *XQ[DS_MAXT];
                 float *Y[DS_MAXT];
                 for (int i = 0; i < nw_; i++) { const int t = wt_[i]; X[i] = bt[t].xn; XQ[i] = bt[t].xnq; XD[i] = bt[t].dxn; Y[i] = lrow[t]; }
-                Job jb[1] = { { &m->out, 0, X, (q8_tr & TQ_HEAD) && ds_have_q8(m->out.type) ? XQ : NULL, XD, Y, NULL } };
+                Job jb[1] = { { &m->out, 0, X, (q8_tr & TQ_HEAD) && ds_have_q8(m->out.type) ? XQ : NULL, XD, Y, sw_ } };
                 ds_run_jobs(jb, 1, nw_, &me);
             }
         }
