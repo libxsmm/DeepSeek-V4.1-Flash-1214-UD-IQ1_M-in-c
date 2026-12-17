@@ -45,6 +45,14 @@ const char *const ds_prof_name[DSP_N] = {
     "attention", "wo_a/wo_b", "ffn mix+norm", "router", "experts+shared up", "experts down", "lm_head"
 };
 
+/* mix partials of an hc chunk in MIX_SPLIT cache lines, one per mix item (one writer per line in
+ * every replica): rows k at 16 (k / MIXR) + k % MIXR, |x|^2 at MIXSS (after the first item's rows) */
+#define MIX_SPLIT 2
+#define MIXR (DS_MIX / MIX_SPLIT)
+#define MIXS (16 * MIX_SPLIT)
+#define MIXO(k) (16 * ((k) / MIXR) + (k) % MIXR)
+#define MIXSS MIXR
+_Static_assert(DS_MIX % MIX_SPLIT == 0 && MIXR < 16, "mix item rows + |x|^2 per line");
 #define AK 32            /* keys per attention task chunk at most (DS_AK: 8..32) */
 #define AKMIN 8
 #define HB 8             /* q heads per attention task (at most: fewer when tasks < threads) */
@@ -54,7 +62,7 @@ enum { GA_PROJ, GA_IQ, GA_O, GA_OA, GA_AO, GA_RL, GA_ACT, GA_Y, GA_EKV, NGATH };
 
 /* per-token buffers ([DS_MAXT][size] each; a token's view offsets them by t * size) */
 #define TOKF(X) X(xs) X(xx) X(xn) X(qa) X(qr) X(kvr) X(ckv) X(cgt) X(kb) X(iw) X(q) X(iq) X(o) X(oa) X(ao) X(rl) \
-                X(act) X(y) X(ekv) X(erow) X(mixp) X(ssp) X(stE) X(est) X(dxn) X(dqr) X(doq) X(doa) X(dact) X(der) X(sc)
+                X(act) X(y) X(ekv) X(erow) X(mixp) X(stE) X(est) X(dxn) X(dqr) X(doq) X(doa) X(dact) X(der) X(sc)
 #define TOKQ(X) X(xnq) X(qrq) X(oq) X(oaq) X(actq) X(erq) X(cand)
 typedef struct {
 #define DECLF(f) float *f;
@@ -126,7 +134,7 @@ DsState *ds_state_new_slack(const DsModel *m, int ctx, int swa_slack)
     ts->qa = ts->qr = m->QL; ts->kvr = ts->ckv = ts->cgt = ts->kb = D; ts->iw = 64;
     ts->q = ts->o = HD; ts->iq = (size_t)m->IH * m->ID; ts->oa = (size_t)m->G * m->OL; ts->rl = (size_t)m->NE * RKC;
     ts->act = (size_t)(m->K + 1) * m->F; ts->ekv = (size_t)(DS_HC + 1) * E; ts->erow = (size_t)(m->ecols ? m->ecols : 1) * (m->pd ? m->pd : CH);
-    ts->mixp = (size_t)nfc * DS_MIX; ts->ssp = nfc; ts->stE = nch; ts->est = (size_t)3 * nfc;
+    ts->mixp = (size_t)nfc * MIXS; ts->stE = nch; ts->est = (size_t)3 * nfc;
     ts->dxn = nch; ts->dqr = m->QL / CH; ts->doq = HD / CH; ts->doa = ts->oa / CH + 1; ts->dact = ts->act / CH; ts->der = ts->erow / CH;
     ts->sc = (size_t)ctx + DS_MAXT;
     ts->xnq = E; ts->qrq = m->QL; ts->oq = HD; ts->oaq = ts->oa; ts->actq = ts->act; ts->erq = ts->erow; ts->cand = (size_t)ctx + DS_MAXT;
@@ -157,7 +165,7 @@ DsState *ds_state_new_slack(const DsModel *m, int ctx, int swa_slack)
 #define ALLOCF(f) b->f = (float *)bump(&a, sizeof(float) * ts->f * DS_MAXT);
 #define ALLOCQ(f) b->f = (int8_t *)bump(&a, ts->f * DS_MAXT);
         TOKF(ALLOCF) TOKQ(ALLOCQ)
-        s->sy[g] = (DsFlag *)bump(&a, sizeof(DsFlag) * (NGATH + 3));
+        s->sy[g] = (DsFlag *)bump(&a, sizeof(DsFlag) * (NGATH + 5));
         b->sel = (int *)bump(&a, sizeof(int) * (size_t)DS_MAXT * m->topk);
         b->nsel = (int *)bump(&a, sizeof(int) * DS_MAXT);
         b->apart = (float *)bump(&a, sizeof(float) * napart);
@@ -212,13 +220,26 @@ static inline float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 int ds_sync_off, ds_push, ds_push_nt;
 
-/* adjacent pairs of the last 2 * nr2 values of x rotated by pos * f (sign -1: inverse) */
+/* adjacent pairs of the last 2 * nr2 values of x rotated by pos * f (sign -1: inverse); the
+ * cos / sin of the last (pos, f) kept per thread (same values, no double trig per call) */
 static void rope_tail(float *x, int n, int nr2, int pos, const float *f, float sign)
 {
+    static __thread const float *mf;
+    static __thread int mpos = -1, mn;
+    static __thread float mc[512], ms[512];   /* nr2 <= D / 2 <= 512 */
+    if (f != mf || pos != mpos || nr2 > mn) {
+        for (int i = 0; i < nr2; i++) {
+            const double ang = (double)pos * f[i];
+            mc[i] = (float)cos(ang);
+            ms[i] = (float)sin(ang);
+        }
+        mf = f;
+        mpos = pos;
+        mn = nr2;
+    }
     float *t = x + n - 2 * nr2;
     for (int i = 0; i < nr2; i++) {
-        const double ang = (double)pos * f[i];
-        const float c = (float)cos(ang), sn = sign * (float)sin(ang);
+        const float c = mc[i], sn = sign * ms[i];
         const float a = t[2 * i], b = t[2 * i + 1];
         t[2 * i] = a * c - b * sn;
         t[2 * i + 1] = a * sn + b * c;
@@ -233,14 +254,14 @@ static void rmsnorm(float *y, const float *x, const float *w, int n, float eps)
 }
 
 /* pre / post / comb of a hyper-connection mix from the chunk partials (every thread, same order) */
-static void hc_coef(const DsModel *m, const float *mixp, const float *ssp, int nfc, const float *scale, const float *base,
+static void hc_coef(const DsModel *m, const float *mixp, int nfc, const float *scale, const float *base,
                     float *pre, float *post, float *comb)
 {
     float mx[DS_MIX], ss = 0.0f;
     for (int k = 0; k < DS_MIX; k++) mx[k] = 0.0f;
     for (int c = 0; c < nfc; c++) {
-        ss += ssp[c];
-        for (int k = 0; k < DS_MIX; k++) mx[k] += mixp[(size_t)c * DS_MIX + k];
+        ss += mixp[(size_t)c * MIXS + MIXSS];
+        for (int k = 0; k < DS_MIX; k++) mx[k] += mixp[(size_t)c * MIXS + MIXO(k)];
     }
     const float rs = 1.0f / sqrtf(ss / (float)(nfc * CH) + m->eps), e = m->hc_eps;
     for (int j = 0; j < DS_HC; j++) {
@@ -274,26 +295,31 @@ static void hc_coef(const DsModel *m, const float *mixp, const float *ssp, int n
         for (int k = 0; k < DS_HC; k++) comb[j * DS_HC + k] = c[j][k];
 }
 
-/* chunk c of the flattened hc stream: mix partials (fn rows . x) and |x|^2 */
-static void mix_part(const float *fn, int fin, const float *xs, int c, float *mixp, float *ssp)
+/* chunk c of the flattened hc stream: mix partials k0..k1 (chunk-major fn rows . x), with k0 == 0 also |x|^2 */
+static void mix_rows(const float *fn, const float *xs, int c, int k0, int k1, float *mixp)
 {
     const float *x = xs + (size_t)c * CH;
-    for (int k = 0; k < DS_MIX; k++) mixp[(size_t)c * DS_MIX + k] = dotf(fn + (size_t)k * fin + (size_t)c * CH, x, CH);
-    ssp[c] = dotf(x, x, CH);
+    for (int k = k0; k < k1; k++) mixp[(size_t)c * MIXS + MIXO(k)] = dotf(fn + ((size_t)c * DS_MIX + k) * CH, x, CH);
+    if (k0 == 0) mixp[(size_t)c * MIXS + MIXSS] = dotf(x, x, CH);
+}
+static void mix_part(const float *fn, const float *xs, int c, float *mixp)
+{
+    mix_rows(fn, xs, c, 0, DS_MIX, mixp);
 }
 
-/* the mix partials of every (token, copy-chunk) item, spread over all threads of all groups (each
- * reads only its chunks' rows of fn) and pushed to every group's replicas */
+/* the mix partials of every (token, copy-chunk, row half) item, spread over all threads of
+ * all groups and pushed to every group's replicas */
 static void mix_items(const DsModel *m, const float *fn, GBuf *bt, int T, int nfc, int tid,
-                      const ptrdiff_t *rp_mixp, const ptrdiff_t *rp_ssp, int g)
+                      const ptrdiff_t *rp_mixp, int g)
 {
-    const int nt = omp_get_num_threads(), n = T * nfc;
+    (void)m;
+    const int nt = omp_get_num_threads(), n = T * nfc * MIX_SPLIT;
     /* item x to thread x * nt / n: spread over the groups */
     for (int x = (int)(((long)tid * n + nt - 1) / nt); x < n && (long)x * nt / n == tid; x++) {
-        const int t = x / nfc, c = x % nfc;
-        mix_part(fn, DS_HC * m->E, bt[t].xs, c, bt[t].mixp, bt[t].ssp);
-        push_rows(rp_mixp, g, bt[t].mixp + (size_t)c * DS_MIX, sizeof(float) * DS_MIX);
-        push_rows(rp_ssp, g, bt[t].ssp + c, sizeof(float));
+        const int t = x / (nfc * MIX_SPLIT), c = x / MIX_SPLIT % nfc, s = x % MIX_SPLIT;
+        const int k0 = DS_MIX * s / MIX_SPLIT, k1 = DS_MIX * (s + 1) / MIX_SPLIT;
+        mix_rows(fn, bt[t].xs, c, k0, k1, bt[t].mixp);
+        push_rows(rp_mixp, g, bt[t].mixp + (size_t)c * MIXS + MIXO(k0), sizeof(float) * (size_t)(k1 - k0 + (s == 0)));
     }
 }
 
@@ -662,15 +688,16 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             for (int g = 0; g < G; g++) { klo[g] = l->ekv.lo[g]; khi[g] = l->ekv.hi[g]; }
     }
     const uint64_t seq0 = ++s->step * 4096;
-    for (int g = 0; g < G; g++) s->sy[g][NGATH].v = s->sy[g][NGATH + 1].v = s->sy[g][NGATH + 2].v = 0;
+    for (int g = 0; g < G; g++)
+        for (int k = NGATH; k < NGATH + 5; k++) s->sy[g][k].v = 0;
     const double tr0 = ds_now();
     ptrdiff_t rp_qa[DS_MAXG], rp_kvr[DS_MAXG], rp_ckv[DS_MAXG], rp_cgt[DS_MAXG], rp_iw[DS_MAXG], rp_iq[DS_MAXG], rp_o[DS_MAXG];
     ptrdiff_t rp_oq[DS_MAXG], rp_doq[DS_MAXG], rp_oa[DS_MAXG], rp_ao[DS_MAXG], rp_rl[DS_MAXG], rp_act[DS_MAXG], rp_y[DS_MAXG], rp_ekv[DS_MAXG];
     reps(rp_qa, s, OFF(qa)); reps(rp_kvr, s, OFF(kvr)); reps(rp_ckv, s, OFF(ckv)); reps(rp_cgt, s, OFF(cgt)); reps(rp_iw, s, OFF(iw));
     reps(rp_iq, s, OFF(iq)); reps(rp_o, s, OFF(o)); reps(rp_oq, s, OFF(oq)); reps(rp_doq, s, OFF(doq)); reps(rp_oa, s, OFF(oa));
     reps(rp_ao, s, OFF(ao)); reps(rp_rl, s, OFF(rl)); reps(rp_act, s, OFF(act)); reps(rp_y, s, OFF(y)); reps(rp_ekv, s, OFF(ekv));
-    ptrdiff_t rp_mixp[DS_MAXG], rp_ssp[DS_MAXG];
-    reps(rp_mixp, s, OFF(mixp)); reps(rp_ssp, s, OFF(ssp));
+    ptrdiff_t rp_mixp[DS_MAXG];
+    reps(rp_mixp, s, OFF(mixp));
 
 #pragma omp parallel
     {
@@ -706,7 +733,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             for (int x = 0; x < T * nfc; x++)
                 if (own(x, T * nfc, &me)) {
                     const int t = x / nfc, c = x % nfc;
-                    mix_part(P(l0->hc_attn_fn), DS_HC * E, bt[t].xs, c, bt[t].mixp, bt[t].ssp);
+                    mix_part(P(l0->hc_attn_fn), bt[t].xs, c, bt[t].mixp);
                 }
         SYNC(DSP_EMBED);
 
@@ -768,7 +795,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                         float *xv = bt[t].xs + (size_t)h * E + i0;
                         const float *val = bt[t].ekv + (size_t)DS_HC * E + i0;
                         for (int i = 0; i < CH; i++) xv[i] += gate * val[i];
-                        mix_part(P(l->hc_attn_fn), DS_HC * E, bt[t].xs, c, bt[t].mixp, bt[t].ssp);
+                        mix_part(P(l->hc_attn_fn), bt[t].xs, c, bt[t].mixp);
                     }
                 SYNC(DSP_ENGRAM);
             }
@@ -786,7 +813,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             const int adef = mixdef && xx_pre;
             if (!adef)
                 for (int t = 0; t < T; t++)
-                    hc_coef(m, bt[t].mixp, bt[t].ssp, nfc, P(l->hc_attn_scale), P(l->hc_attn_base), pre_a[t], post_a[t], comb_a[t]);
+                    hc_coef(m, bt[t].mixp, nfc, P(l->hc_attn_scale), P(l->hc_attn_base), pre_a[t], post_a[t], comb_a[t]);
             if (!xx_pre) {
                 for (int x = 0; x < T * nch; x++)
                     if (own(x, T * nch, &me)) {
@@ -918,7 +945,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 const int8_t *XQ[DS_MAXT];
                 float *Y[2][DS_MAXT];
                 for (int t = 0; t < T; t++) { X[t] = bt[t].qr; XQ[t] = bt[t].qrq; XD[t] = bt[t].dqr; Y[0][t] = bt[t].q; Y[1][t] = bt[t].iq; }
-                if (adef) mix_items(m, P(l->hc_attn_fn), bt, T, nfc, tid, rp_mixp, rp_ssp, g);
+                if (adef) mix_items(m, P(l->hc_attn_fn), bt, T, nfc, tid, rp_mixp, g);
                 if (qpriv)
                     for (int t = 0; t < T; t++) {
                         rmsnorm(qrl[t], bt[t].qa, P(l->q_norm), QL, m->eps);
@@ -1020,11 +1047,14 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             const int nhb = (nhg + hbs - 1) / hbs;
             off[0] = 0;
             for (int t = 0; t < T; t++) off[t + 1] = off[t] + ckn[t] * nhb;
+            /* tasks, then (after the barrier) merges, claimed from the group's counter (this layer's
+             * parity; every thread's last claim fails once per loop, so the merges start at off[T] + n) */
+            uint64_t *actr = &s->sy[g][NGATH + 3 + (il & 1)].v;
+            if (me.r == 0) __atomic_store_n(&s->sy[g][NGATH + 3 + ((il + 1) & 1)].v, 0, __ATOMIC_RELAXED);
             {
                 const float ksc = 1.0f / sqrtf((float)D);
                 const float *cmp = r ? b->comp[src] : NULL;
-                for (int x = 0; x < off[T]; x++)
-                    if (own(x, off[T], &me)) {
+                for (int x; (x = (int)__atomic_fetch_add(actr, 1, __ATOMIC_RELAXED)) < off[T];) {
                         int t = 0;
                         while (x >= off[t + 1]) t++;
                         const int rem = x - off[t], hb = rem / ckn[t], ck = rem % ckn[t], p = pos + t;
@@ -1056,28 +1086,32 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                     }
             }
             SYNC(DSP_ATTN);
-            for (int x = 0; x < nhg * T; x++)
-                if (own(x, nhg * T, &me)) {
-                    const int hh = x / T, t = x % T, h = m->h0[g] + hh, p = pos + t;
+            /* merge items (head, token, 256-slice): the rope tail must fall inside the last slice */
+            const int nsl = D % CH == 0 && 2 * NR2 <= CH ? D / CH : 1, sw = D / nsl;
+            /* wo_a reads only the int8 copy: the fp32 o stays in the producing group */
+            int oq_only = (q8_tr & TQ_WOA) && D % CH == 0;
+            for (int k = 0; k < m->G; k++) oq_only = oq_only && ds_have_q8(l->wo_a[k].type);
+            for (int x; (x = (int)__atomic_fetch_add(actr, 1, __ATOMIC_RELAXED) - (off[T] + me.n)) < nhg * T * nsl;) {
+                    const int hh = x / (T * nsl), t = x / nsl % T, i0 = x % nsl * sw, h = m->h0[g] + hh, p = pos + t;
                     const float *pp = b->apart + ((size_t)hh * DS_MAXT + t) * s->maxck * (D + 2);
                     float mxa = -INFINITY;
                     for (int c = 0; c < ckn[t]; c++) mxa = fmaxf(mxa, pp[(size_t)c * (D + 2)]);
                     float sa = expf(P(l->sinks)[h] - mxa), *oh = bt[t].o + (size_t)h * D;
-                    for (int i = 0; i < D; i++) oh[i] = 0.0f;
+                    for (int i = i0; i < i0 + sw; i++) oh[i] = 0.0f;
                     for (int c = 0; c < ckn[t]; c++) {
                         const float *pc = pp + (size_t)c * (D + 2), f = expf(pc[0] - mxa);
                         sa += pc[1] * f;
-                        for (int i = 0; i < D; i++) oh[i] += pc[2 + i] * f;
+                        for (int i = i0; i < i0 + sw; i++) oh[i] += pc[2 + i] * f;
                     }
                     const float iv = 1.0f / sa;
-                    for (int i = 0; i < D; i++) oh[i] *= iv;
-                    rope_tail(oh, D, NR2, p, fr, -1.0f);
-                    push_rows(rp_o, g, oh, sizeof(float) * (size_t)D);
+                    for (int i = i0; i < i0 + sw; i++) oh[i] *= iv;
+                    if (i0 + sw == D) rope_tail(oh, D, NR2, p, fr, -1.0f);
+                    push_rows(oq_only ? NULL : rp_o, g, oh + i0, sizeof(float) * (size_t)sw);
                     if ((q8_tr & TQ_WOA) && D % CH == 0) {
-                        for (int c = 0; c < D / CH; c++)
+                        for (int c = i0 / CH; c < (i0 + sw) / CH; c++)
                             ds_quant_x(bt[t].oq + (size_t)h * D + c * CH, bt[t].doq + ((size_t)h * D + c * CH) / CH, oh + c * CH, CH);
-                        push_rows(rp_oq, g, bt[t].oq + (size_t)h * D, (size_t)D);
-                        push_rows(rp_doq, g, bt[t].doq + (size_t)h * D / CH, sizeof(float) * (size_t)(D / CH));
+                        push_rows(rp_oq, g, bt[t].oq + (size_t)h * D + i0, (size_t)sw);
+                        push_rows(rp_doq, g, bt[t].doq + ((size_t)h * D + i0) / CH, sizeof(float) * (size_t)(sw / CH));
                     }
                 }
             {
@@ -1087,7 +1121,8 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 const size_t bo[3] = { OFF(o), OFF(oq), OFF(doq) };
                 const int *lo_[3] = { qlo, q4lo, qslo }, *hi_[3] = { qhi, q4hi, qshi }, ns_[3] = { T, T, T };
                 const int st_[3] = { (int)s->ts.o, (int)(s->ts.oq / 4), (int)s->ts.doq };
-                GATHERV(DSP_ATTN, GA_O, (q8_tr & TQ_WOA) && D % CH == 0 ? 3 : 1, bo, lo_, hi_, ns_, st_);
+                const int o0 = oq_only;
+                GATHERV(DSP_ATTN, GA_O, (q8_tr & TQ_WOA) && D % CH == 0 ? 3 - o0 : 1, bo + o0, lo_ + o0, hi_ + o0, ns_ + o0, st_ + o0);
             }
             if ((q8_tr & TQ_WOA) && D % CH) {
                 /* heads narrower than a 256-block: every group quantizes the gathered o */
@@ -1146,7 +1181,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             }
             if (adef)
                 for (int t = 0; t < T; t++)
-                    hc_coef(m, bt[t].mixp, bt[t].ssp, nfc, P(l->hc_attn_scale), P(l->hc_attn_base), pre_a[t], post_a[t], comb_a[t]);
+                    hc_coef(m, bt[t].mixp, nfc, P(l->hc_attn_scale), P(l->hc_attn_base), pre_a[t], post_a[t], comb_a[t]);
             /* ---- hc_post of the attention output, by chunk owner: the FFN mix partials of the new
              * stream's four copies of the chunk (deferred: formed during gate/up) and its collapse
              * with this layer's attention pre-mix */
@@ -1155,13 +1190,13 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                     const int t = x / nch, c = x % nch, i0 = c * CH;
                     hc_post_chunk(bt[t].xs, bt[t].ao + i0, E, i0, post_a[t], comb_a[t]);
                     if (!mixdef)
-                        for (int h = 0; h < DS_HC; h++) mix_part(P(l->hc_ffn_fn), DS_HC * E, bt[t].xs, h * nch + c, bt[t].mixp, bt[t].ssp);
+                        for (int h = 0; h < DS_HC; h++) mix_part(P(l->hc_ffn_fn), bt[t].xs, h * nch + c, bt[t].mixp);
                     collapse_chunk(&bt[t], E, c, pre_a[t], nfold ? P(l->ffn_norm) : NULL, q8_mode);
                 }
             SYNC(DSP_FMIX);
             if (!mixdef)
                 for (int t = 0; t < T; t++)
-                    hc_coef(m, bt[t].mixp, bt[t].ssp, nfc, P(l->hc_ffn_scale), P(l->hc_ffn_base), pre_f[t], post_f[t], comb_f[t]);
+                    hc_coef(m, bt[t].mixp, nfc, P(l->hc_ffn_scale), P(l->hc_ffn_base), pre_f[t], post_f[t], comb_f[t]);
             float ivf[DS_MAXT];
             for (int t = 0; t < T; t++) ivf[t] = nfold ? 1.0f / sqrtf(red(bt[t].stE, 0, nch) / (float)E + m->eps) : 1.0f;
             if (!nfold) {
@@ -1248,7 +1283,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 }
             un[nue] = T;
             for (int t = 0; t < T; t++) { ut[nue][t] = t; uk[nue][t] = K; }
-            if (mixdef) mix_items(m, P(l->hc_ffn_fn), bt, T, nfc, tid, rp_mixp, rp_ssp, g);
+            if (mixdef) mix_items(m, P(l->hc_ffn_fn), bt, T, nfc, tid, rp_mixp, g);
             {
                 /* items owned by weight cost: bytes times the type's time per byte (tcost), the routed
                  * rows' scattered reads weighted iq_cost % more: thread r takes the items starting
@@ -1388,7 +1423,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
              * and its collapse with this pre-mix (or the final collapse) unless an engram comes first */
             if (mixdef)
                 for (int t = 0; t < T; t++)
-                    hc_coef(m, bt[t].mixp, bt[t].ssp, nfc, P(l->hc_ffn_scale), P(l->hc_ffn_base), pre_f[t], post_f[t], comb_f[t]);
+                    hc_coef(m, bt[t].mixp, nfc, P(l->hc_ffn_scale), P(l->hc_ffn_base), pre_f[t], post_f[t], comb_f[t]);
             for (int t = 0; t < T; t++) memcpy(pre_prev[t], pre_f[t], sizeof pre_f[t]);
             const DsLayer *ln = il + 1 < m->L ? &m->layer[il + 1] : NULL;
             xx_pre = !ln || ln->engram < 0;
@@ -1398,7 +1433,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                     hc_post_chunk(bt[t].xs, bt[t].y + i0, E, i0, post_f[t], comb_f[t]);
                     if (xx_pre) {
                         if (ln && !mixdef)
-                            for (int h = 0; h < DS_HC; h++) mix_part(P(ln->hc_attn_fn), DS_HC * E, bt[t].xs, h * nch + c, bt[t].mixp, bt[t].ssp);
+                            for (int h = 0; h < DS_HC; h++) mix_part(P(ln->hc_attn_fn), bt[t].xs, h * nch + c, bt[t].mixp);
                         collapse_chunk(&bt[t], E, c, pre_f[t], nfold ? (ln ? P(ln->attn_norm) : P(m->out_norm)) : NULL, q8_mode);
                     }
                 }

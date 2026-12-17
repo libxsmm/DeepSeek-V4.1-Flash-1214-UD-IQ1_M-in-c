@@ -249,6 +249,19 @@ int main(int argc, char **argv)
                 }
                 if (ds_g.ng > 1 && mx > 0) printf("  groups %.3f..%.3f", 1e3 * gmn / n, 1e3 * gmx / n);
                 printf("\n");
+                /* DS_PROF_T=k: the k slowest threads of the phase (tid g/rank work) */
+                const int kt = getenv("DS_PROF_T") ? atoi(getenv("DS_PROF_T")) : 0;
+                if (kt > 0 && mx > 0) {
+                    char used[1024] = { 0 };
+                    printf("     slowest:");
+                    for (int i = 0; i < kt && i < nt; i++) {
+                        int b = -1;
+                        for (int t = 0; t < nt; t++) if (!used[t] && (b < 0 || ds_prof_work[t][k] > ds_prof_work[b][k])) b = t;
+                        used[b] = 1;
+                        printf(" t%d g%d/r%d %.3f", b, ds_g.grp[b], ds_g.rank[b], 1e3 * ds_prof_work[b][k] / n);
+                    }
+                    printf("\n");
+                }
             }
             printf("  %-16s wall %6.3f  %.3f GB/token  %.0f GB/s\n", "total", 1e3 * tw / n, tb / 1e9, tb * n / tw / 1e9);
         }

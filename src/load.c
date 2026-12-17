@@ -415,11 +415,25 @@ static void repack(DsModel *m)
     }
 }
 
+/* hc mix weights [DS_MIX][DS_HC E] to chunk-major [DS_HC E / 256][DS_MIX][256]: one chunk's rows contiguous */
+static void mix_chunk_major(float *fn, int fin)
+{
+    float *t = (float *)malloc(sizeof(float) * (size_t)fin * DS_MIX);
+    for (int c = 0; c < fin / 256; c++)
+        for (int k = 0; k < DS_MIX; k++) memcpy(t + ((size_t)c * DS_MIX + k) * 256, fn + (size_t)k * fin + (size_t)c * 256, 256 * sizeof(float));
+    memcpy(fn, t, sizeof(float) * (size_t)fin * DS_MIX);
+    free(t);
+}
+
 /* read every pending range, then a node-local copy of the small-tensor arena per group */
 static int finish(DsModel *m)
 {
     if (load_flush(m)) return -1;
     repack(m);
+    for (int il = 0; il < m->L; il++) {
+        if (m->layer[il].hc_attn_fn) mix_chunk_major(m->layer[il].hc_attn_fn, DS_HC * m->E);
+        if (m->layer[il].hc_ffn_fn) mix_chunk_major(m->layer[il].hc_ffn_fn, DS_HC * m->E);
+    }
     for (int gg = 0; gg < ds_g.ng; gg++) {
         char *rep = (char *)ds_alloc_node(arena_used, ds_g.node[gg]);
         if (!rep) return -1;
