@@ -1391,7 +1391,8 @@ DEF_ROWS_Q8_P(iq3xxs_rows_q8_P, iq3xxs_row_q8_g, BIQ3XXS, DS_IQ3_XXS)
 DEF_ROWS_Q8_P(iq4xs_rows_q8_P, iq4xs_row_q8_g, BIQ4XS, DS_IQ4_XS)
 DEF_ROWS_Q8_P(q80_rows_q8_P, q80_row_q8_g, BQ80, DS_Q8_0)
 
-/* Kernels that also need the sums of every 4 activations (s4, per call and token): */
+/* Kernels that also need the sums of every 4 activations (s4 << 16: the high word of each lane,
+ * per call and token): */
 #define S4_MAXIN 8192
 #define DEF_ROWS_Q8_S4_P(name, rowfn, RT, ty)                                                  \
 static void name(float *const *Y, const int8_t *const *XQ, const float *const *DX, int T,     \
@@ -1402,8 +1403,8 @@ static void name(float *const *Y, const int8_t *const *XQ, const float *const *D
     const int32_t *S4[DS_MAXT];                                                                \
     for (int t = 0; t < T; t++) {                                                              \
         for (int i = 0; i < in; i += 64)                                                       \
-            _mm512_store_si512((void *)(s4x[t] + i / 4), _mm512_dpbusd_epi32(_mm512_setzero_si512(), \
-                               _mm512_set1_epi8(1), _mm512_loadu_si512((const void *)(XQ[t] + i)))); \
+            _mm512_store_si512((void *)(s4x[t] + i / 4), _mm512_slli_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), \
+                               _mm512_set1_epi8(1), _mm512_loadu_si512((const void *)(XQ[t] + i))), 16)); \
         S4[t] = s4x[t];                                                                        \
     }                                                                                          \
     for (int o = o0; o < o1; o++) {                                                            \
@@ -1421,24 +1422,33 @@ static void name(float *const *Y, const int8_t *const *XQ, const float *const *D
 AI void iq1s_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *const *DX, const int32_t *const *S4,
                       const BIQ1S *b, int in, int o, const int G)
 {
-    const __m512i lo16 = _mm512_set1_epi32(0xFFFF), one = _mm512_set1_epi8(1);
+    const __m512i one = _mm512_set1_epi8(1);
+    /* the 32 grid indices of a block as words, and the 8 (8 (2s + 1), (+-1 - 8) (2s + 1)) pairs:
+     * per block a few vector ops instead of scalar side data per 64 weights */
+    const __m512i g4 = _mm512_set_epi16(7, 7, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
+    const __m512i sh3 = _mm512_set_epi16(9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0);
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += DS_QK, b++) {
         _mm_prefetch((const char *)b + DS_PF_IQ, _MM_HINT_T0);
+        const __m128i qhv = _mm_loadu_si128((const __m128i *)b->qh);
+        const __m512i qhw = _mm512_permutexvar_epi16(g4, _mm512_castsi128_si512(qhv));
+        const __m512i idx = _mm512_or_si512(_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)b->qs)),
+            _mm512_slli_epi16(_mm512_and_si512(_mm512_srlv_epi16(qhw, sh3), _mm512_set1_epi16(7)), 8));
+        const __m256i q32 = _mm256_cvtepu16_epi32(qhv);
+        const __m256i s = _mm256_add_epi32(_mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(q32, 12), _mm256_set1_epi32(7)), 1),
+                                           _mm256_set1_epi32(1));
+        const __m256i c2 = _mm256_mullo_epi32(s, _mm256_sub_epi32(_mm256_set1_epi32(-7), _mm256_slli_epi32(_mm256_srli_epi32(q32, 15), 1)));
+        const __m512i CV = _mm512_castsi256_si512(_mm256_or_si256(_mm256_slli_epi32(s, 3), _mm256_slli_epi32(c2, 16)));
         __m512i iacc[GMAX];
         for (int g = 0; g < G; g++) iacc[g] = _mm512_setzero_si512();
         for (int j = 0; j < 4; j++) {
-            const uint16_t h0 = b->qh[2 * j], h1 = b->qh[2 * j + 1];
-            const __m512i u = _mm512_add_epi8(iq1s_grid64(b->qs + 8 * j, b->qh + 2 * j), one);
-            const int s0 = 2 * ((h0 >> 12) & 7) + 1, s1 = 2 * ((h1 >> 12) & 7) + 1;
-            const int c0 = ((h0 & 0x8000 ? -1 : 1) - 8) * s0, c1 = ((h1 & 0x8000 ? -1 : 1) - 8) * s1;
-            const __m512i cv = lanes8_2((int)((uint32_t)(8 * s0) | ((uint32_t)c0 << 16)),
-                                        (int)((uint32_t)(8 * s1) | ((uint32_t)c1 << 16)));
+            const __m512i u = _mm512_add_epi8(_mm512_i32gather_epi64(_mm256_cvtepu16_epi32(_mm512_extracti32x4_epi32(idx, j)),
+                                                                     (const void *)iq1s_grid, 8), one);
+            const __m512i cv = _mm512_permutexvar_epi32(lanes8_2(2 * j, 2 * j + 1), CV);
             for (int g = 0; g < G; g++) {
                 const __m512i dp = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u, _mm512_loadu_si512((const void *)(XQ[g] + i + 64 * j)));
-                const __m512i pr = _mm512_or_si512(_mm512_and_si512(dp, lo16),
-                                                   _mm512_slli_epi32(_mm512_load_si512((const void *)(S4[g] + (i + 64 * j) / 4)), 16));
+                const __m512i pr = _mm512_mask_blend_epi16(0xAAAAAAAAu, dp, _mm512_load_si512((const void *)(S4[g] + (i + 64 * j) / 4)));
                 iacc[g] = _mm512_dpwssd_epi32(iacc[g], pr, cv);
             }
         }
@@ -1467,7 +1477,7 @@ AI void q5k_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *cons
         for (int g = 0; g < G; g++) isc[g] = imn[g] = _mm512_setzero_si512();
         for (int j = 0; j < 4; j++) {
             const __m512i u = q5k_codes64(b->qs + 32 * j, qh, j);
-            const __m512i sv = lanes8_2(sc[2 * j], sc[2 * j + 1]), mv = lanes8_2(mn[2 * j], mn[2 * j + 1]);
+            const __m512i sv = lanes8_2(sc[2 * j], sc[2 * j + 1]), mv = lanes8_2(mn[2 * j] << 16, mn[2 * j + 1] << 16);
             for (int g = 0; g < G; g++) {
                 const __m512i dp = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u, _mm512_loadu_si512((const void *)(XQ[g] + i + 64 * j)));
                 isc[g] = _mm512_dpwssd_epi32(isc[g], dp, sv);
