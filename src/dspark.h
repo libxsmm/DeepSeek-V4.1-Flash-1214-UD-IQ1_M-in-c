@@ -17,5 +17,10 @@ int ds_draft_context(DsDraft *d, const float *taps, int n, int pos0);
  * ds_draft_context); out[i] proposes position pos0 + 1 + i. Returns nd, or -1. */
 int ds_draft_propose(DsDraft *d, int anchor, int pos0, int nd, int *out);
 void ds_draft_stats(const DsDraft *d, long *blocks, long *drafted, double *t_ctx, double *t_draft);
+double ds_draft_markov_time(const DsDraft *d);
+/* adaptive draft length: the number of drafts (0..nmax) with the most expected tokens per time,
+ * from the measured acceptance per depth and the draft / verify costs fed back after each step */
+int ds_draft_choose(DsDraft *d, int nmax);
+void ds_draft_feedback(DsDraft *d, int n, int acc, double t_draft, double t_verify);
 
 #endif /* DS_DSPARK_H */

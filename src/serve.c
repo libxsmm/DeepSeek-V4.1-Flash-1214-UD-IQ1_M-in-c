@@ -85,6 +85,7 @@ int ds_serve(const DsModel *m, DsState *st, const char *path, DsDraft *dr, int s
     v.st = st;
     const int ctx = ds_state_ctx(st);
     if (getenv("DS_SERVE_SPEC") && atoi(getenv("DS_SERVE_SPEC")) == 0) spec_n = 0;
+    const int adapt = !(getenv("DS_ADAPT") && atoi(getenv("DS_ADAPT")) == 0);
     if (dr) {
         v.dr = dr;
         v.taps = (float *)malloc(sizeof(float) * (size_t)DS_MAXT * m->ntarget * m->E);
@@ -195,10 +196,13 @@ int ds_serve(const DsModel *m, DsState *st, const char *path, DsDraft *dr, int s
                 vis = pos0;
             }
             int handled = status != 0 || out != rows;
-            if (!handled && spec_n > 0 && n == 1 && n_out == 1 && pos0 + spec_n + 1 <= ctx) {
+            const int one = !handled && spec_n > 0 && n == 1 && n_out == 1 && pos0 + spec_n + 1 <= ctx;
+            const int sn = one ? (adapt ? ds_draft_choose(dr, spec_n) : spec_n) : 0;
+            if (sn > 0) {
                 int d[DS_MAXT];
                 const double tv = ds_now();
-                const int nd = ds_draft_propose(dr, rid[0], pos0, spec_n, d);
+                const int nd = ds_draft_propose(dr, rid[0], pos0, sn, d);
+                const double tvd = ds_now();
                 if (nd > 0) {
                     int tt[DS_MAXT];
                     float *lr[DS_MAXT];
@@ -223,6 +227,7 @@ int ds_serve(const DsModel *m, DsState *st, const char *path, DsDraft *dr, int s
                         n_spec++; n_acc += acc;
                     }
                     t_verify += ds_now() - tv;
+                    if (adapt && status == 0) ds_draft_feedback(dr, nd, acc, tvd - tv, ds_now() - tvd);
                     handled = 1;
                 }
             }
@@ -231,6 +236,7 @@ int ds_serve(const DsModel *m, DsState *st, const char *path, DsDraft *dr, int s
                 const double tb = ds_now();
                 if (feed(&v, (int)n, want, rows) != 0) { ds_state_reset(st); vis = 0; status = -5; }
                 else {
+                    if (one && adapt) ds_draft_feedback(dr, 0, 0, 0.0, ds_now() - tb);
                     vis = pos0 + (int)n;
                     if (n > 1) t_batch += ds_now() - tb;
                 }

@@ -156,14 +156,21 @@ int main(int argc, char **argv)
          * one sweep, keep the agreeing prefix and the target's next token, feed the draft the
          * committed positions, rewind the rest (free: positional state) */
         int y = argmax(lg, m.nv), done = 1, pos = np;
-        long nblk = 0, nacc = 0;
+        long nblk = 0, nacc = 0, nprop = 0, ndr = 0;
         double tsw = 0, tac = 0;
+        /* DS_ADAPT=0: always dsp_n drafts; else up to dsp_n, chosen per step */
+        const int adapt = !(getenv("DS_ADAPT") && atoi(getenv("DS_ADAPT")) == 0);
         printf(" %d", y);
         const double a = ds_now();
         while (done < gen) {
             int dft[DS_MAXT], tt[DS_MAXT];
-            const int nd = ds_draft_propose(dr, y, pos, dsp_n, dft);
+            const int want = adapt ? ds_draft_choose(dr, dsp_n) : dsp_n;
+            const double t0 = ds_now();
+            const int nd = want > 0 ? ds_draft_propose(dr, y, pos, want, dft) : 0;
+            const double tdft = ds_now() - t0;
             const int n = nd > 0 ? nd : 0;
+            nprop += n > 0;
+            ndr += n;
             float *lr[DS_MAXT];
             tt[0] = y;
             for (int t = 0; t < n; t++) tt[t + 1] = dft[t];
@@ -175,6 +182,7 @@ int main(int argc, char **argv)
             ds_argmax_rows(lr, n + 1, m.nv, am);
             while (acc < n && am[acc] == dft[acc]) acc++;
             tsw += tq - ts;
+            if (adapt) ds_draft_feedback(dr, n, acc, tdft, tq - ts);
             tac += ds_now() - tq;
             if (ds_draft_context(dr, taps, acc + 1, pos) != 0) { fprintf(stderr, "\ndraft context failed\n"); return 1; }
             pos += acc + 1;
@@ -189,10 +197,11 @@ int main(int argc, char **argv)
         long bl, dd;
         double tc, tdr;
         ds_draft_stats(dr, &bl, &dd, &tc, &tdr);
-        printf("\ndspark: %ld blocks of %d drafts, %.2f accepted/block (%.1f%%), %.2f tokens/sweep, "
-               "draft %.2f ms/block, context %.2f ms/block, verify sweep %.2f ms/block, accept %.2f ms/block\n", nblk, dsp_n,
-               (double)nacc / nblk, 100.0 * nacc / ((double)nblk * dsp_n), (double)(nacc + nblk) / nblk, 1e3 * tdr / bl,
-               1e3 * tc / bl, 1e3 * tsw / nblk, 1e3 * tac / nblk);
+        printf("\ndspark: %ld steps, %ld with drafts (%.2f drafts each, max %d), %.2f accepted/draft step (%.1f%%), %.2f tokens/sweep, "
+               "draft %.2f ms/block (markov %.2f), context %.2f ms/step, verify sweep %.2f ms/step, accept %.2f ms/step\n", nblk, nprop,
+               nprop ? (double)ndr / nprop : 0.0, dsp_n, nprop ? (double)nacc / nprop : 0.0, ndr ? 100.0 * nacc / ndr : 0.0,
+               (double)(nacc + nblk) / nblk, bl ? 1e3 * tdr / bl : 0.0, bl ? 1e3 * ds_draft_markov_time(dr) / bl : 0.0,
+               1e3 * tc / nblk, 1e3 * tsw / nblk, 1e3 * tac / nblk);
         gen = done;
     }
     for (int stp = 0; !dr && stp < gen; stp++) {
