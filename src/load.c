@@ -508,7 +508,21 @@ int ds_model_load(DsModel *m, const char *path)
     if (!tout) return -1;
     m->nv = (int)tout->ne[1];
     if (G > H) { fprintf(stderr, "ds41: %d groups but only %d heads\n", G, H); return -1; }
-    for (int gg = 0; gg < G; gg++) { m->h0[gg] = H * gg / G; m->h1[gg] = H * (gg + 1) / G; }
+    /* heads by thread count (largest remainder): GNR SNC nodes have 42 or 43 cores */
+    {
+        int nh[DS_MAXG], left = H;
+        for (int gg = 0; gg < G; gg++) { nh[gg] = (int)((long)H * ds_g.nth[gg] / ds_g.cum[G]); left -= nh[gg]; }
+        while (left-- > 0) {
+            int best = 0;
+            long br = -1;
+            for (int gg = 0; gg < G; gg++) {
+                const long rem = (long)H * ds_g.nth[gg] - (long)nh[gg] * ds_g.cum[G];
+                if (rem > br) { br = rem; best = gg; }
+            }
+            nh[best]++;
+        }
+        for (int gg = 0; gg < G; gg++) { m->h0[gg] = gg ? m->h1[gg - 1] : 0; m->h1[gg] = m->h0[gg] + nh[gg]; }
+    }
     int vlo[DS_MAXG], vhi[DS_MAXG];
     share(m->nv, vlo, vhi);
     arena_cap = (size_t)512 << 20;

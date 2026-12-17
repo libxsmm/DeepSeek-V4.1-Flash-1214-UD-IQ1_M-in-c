@@ -375,7 +375,7 @@ static void engram_ids(const DsModel *m, const int *toks, int p, int e, uint32_t
 
 /* int8 activations: q8_tr for the trunk (attention, shared expert, engram, lm_head), q8_ex for the
  * routed experts; q8_mode when either needs the quantized FFN / attention input */
-static int q8_mode = -1, q8_tr, q8_ex, nfold, qpriv;
+static int q8_mode = -1, q8_tr, q8_ex, nfold, qpriv, iq_cost;
 #define DS_QLMAX 2048
 enum { TQ_PROJ = 2, TQ_QB = 4, TQ_WOA = 8, TQ_WOB = 16, TQ_SH = 32, TQ_HEAD = 64, TQ_ENG = 128, TQ_ALL = 254 };
 
@@ -520,6 +520,8 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
         nfold = !(getenv("DS_NORM_FOLD") && atoi(getenv("DS_NORM_FOLD")) == 0);
         /* DS_QR_PRIV=0: q_a normed once per token, a barrier before q_b */
         qpriv = m->QL <= DS_QLMAX && !(getenv("DS_QR_PRIV") && atoi(getenv("DS_QR_PRIV")) == 0);
+        /* DS_IQ_COST: time per byte of the routed IQ rows vs the shared expert's, in percent */
+        iq_cost = getenv("DS_IQ_COST") ? atoi(getenv("DS_IQ_COST")) : 180;   /* GNR sweep 100..350 */
     }
     for (int t = 0; t < T; t++) s->toks[pos + t] = tok[t];
     int tapi[DS_MAXL];
@@ -1073,7 +1075,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 /* items owned by weight bytes (the shared expert's Q8_0/Q6_K rows weigh ~4x the
                  * routed IQ rows): thread r takes the items starting in its share of the bytes */
                 const int nf = fhi[g] - flo[g], nfb = (nf + PB - 1) / PB, nit = (nue + 1) * nfb;
-                const size_t cs = l->sh_gu.rb, cr = l->gate_up.rb, tot = (size_t)nf * (cs + (size_t)nue * cr);
+                const size_t cs = l->sh_gu.rb * 100, cr = l->gate_up.rb * (size_t)iq_cost, tot = (size_t)nf * (cs + (size_t)nue * cr);
                 const size_t blo = tot * (size_t)me.r / (size_t)me.n, bhi = tot * (size_t)(me.r + 1) / (size_t)me.n;
                 for (int x = 0; x < nit; x++) {
                     const int u = (x / nfb + nue) % (nue + 1), f0 = (x % nfb) * PB, f1 = f0 + PB < nf ? f0 + PB : nf;
