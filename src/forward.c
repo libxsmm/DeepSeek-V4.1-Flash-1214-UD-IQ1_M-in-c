@@ -436,14 +436,21 @@ void ds_run_jobs(const Job *j, int n, int T, const Me *me)
 void ds_gather_v(DsFlag *const *sy, int k, int ka, uint64_t target, const DsGSeg *sg, int ns, uint64_t seq, const Me *me)
 {
     static int bar = -1;
-    if (bar < 0) bar = getenv("DS_GATHER_BAR") && atoi(getenv("DS_GATHER_BAR")) > 0;
+    if (bar < 0) bar = getenv("DS_GATHER_BAR") ? atoi(getenv("DS_GATHER_BAR")) : 0;
     const int G = ds_g.ng, g = me->g;
     if (ds_sync_off) return;
     if (G == 1) { gsync(me); return; }
     if (bar) {
-        /* DS_GATHER_BAR=1: the group barrier says the slice is complete, rank 0 publishes it */
+        /* DS_GATHER_BAR=1: the group barrier says the slice is complete, rank 0 publishes it;
+         * 2: rank 0 also waits for the other groups' flags, so one thread per group spins on them */
         gsync(me);
-        if (me->r == 0) __atomic_store_n(&sy[g][k].v, seq, __ATOMIC_RELEASE);
+        if (me->r == 0) {
+            __atomic_store_n(&sy[g][k].v, seq, __ATOMIC_RELEASE);
+            if (bar == 2)
+                for (int h = 0; h < G; h++)
+                    while ((int64_t)(__atomic_load_n(&sy[h][k].v, __ATOMIC_ACQUIRE) - seq) < 0) __builtin_ia32_pause();
+        }
+        if (bar == 2) gsync(me);
     } else if (__atomic_add_fetch(&sy[g][ka].v, 1, __ATOMIC_ACQ_REL) == target)
         __atomic_store_n(&sy[g][k].v, seq, __ATOMIC_RELEASE);
     long tot = 0;
