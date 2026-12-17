@@ -1,0 +1,8 @@
+build*/
+bin*/
+work/tiny/
+work/logs/
+work/runs/
+tests/fixtures/*.gguf
+__pycache__/
+work/ref/
