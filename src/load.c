@@ -288,6 +288,96 @@ static float *rope_freqs(const DsModel *m, int yarn)
     return f;
 }
 
+/* every layer's matrices and small tensors, sliced over the groups */
+static int load_layers(DsModel *m)
+{
+    const int E = m->E, H = m->H, D = m->D, QL = m->QL, G = ds_g.ng;
+    int qlo[DS_MAXG], qhi[DS_MAXG], alo[DS_MAXG], ahi[DS_MAXG], dlo[DS_MAXG], dhi[DS_MAXG], ilo[DS_MAXG], ihi[DS_MAXG];
+    int iqlo[DS_MAXG], iqhi[DS_MAXG], olo[DS_MAXG], ohi[DS_MAXG], elo[DS_MAXG], ehi[DS_MAXG], nlo[DS_MAXG], nhi[DS_MAXG];
+    int flo[DS_MAXG], fhi[DS_MAXG], klo[DS_MAXG], khi[DS_MAXG], wlo[DS_MAXG], whi[DS_MAXG];
+    for (int gg = 0; gg < G; gg++) { qlo[gg] = m->h0[gg] * D; qhi[gg] = m->h1[gg] * D; }
+    share(QL, alo, ahi);
+    share(D, dlo, dhi);
+    share(m->IH, ilo, ihi);
+    share(m->IH * m->ID, iqlo, iqhi);
+    share(m->OL, olo, ohi);
+    share(E, elo, ehi);
+    share(m->NE, nlo, nhi);
+    share(m->F, flo, fhi);
+    share(E * (DS_HC + 1), klo, khi);
+    whole(m->ID, wlo, whi);
+    const int HDG = H / m->G * D;
+    for (int il = 0; il < m->L; il++) {
+        DsLayer *l = &m->layer[il];
+        char n[160], n2[160];
+#define NM(s) (snprintf(n, sizeof n, "blk.%d.%s", il, s), n)
+#define NM2(s) (snprintf(n2, sizeof n2, "blk.%d.%s", il, s), n2)
+        if (load_mat(m, &l->wq_a, NM("attn_q_a.weight"), E, QL, 1, alo, ahi) ||
+            load_mat(m, &l->wq_b, NM("attn_q_b.weight"), QL, H * D, 1, qlo, qhi) ||
+            load_mat(m, &l->wkv, NM("attn_kv.weight"), E, D, 1, dlo, dhi) ||
+            load_mat(m, &l->wo_b, NM("attn_output_b.weight"), m->G * m->OL, E, 1, elo, ehi) ||
+            load_mat(m, &l->router, NM("ffn_gate_inp.weight"), E, m->NE, 1, nlo, nhi) ||
+            load_pair(m, &l->gate_up, NM("ffn_gate_exps.weight"), NM2("ffn_up_exps.weight"), E, m->F, m->NE, flo, fhi) ||
+            load_mat(m, &l->down, NM("ffn_down_exps.weight"), m->F, E, m->NE, elo, ehi) ||
+            load_pair(m, &l->sh_gu, NM("ffn_gate_shexp.weight"), NM2("ffn_up_shexp.weight"), E, m->F, 1, flo, fhi) ||
+            load_mat(m, &l->sh_down, NM("ffn_down_shexp.weight"), m->F, E, 1, elo, ehi))
+            return -1;
+        /* the grouped low-rank output: o-group k is rows [k OL, (k + 1) OL) of one [H D / G, G OL] tensor */
+        const DsTensor *ta = find(m, NM("attn_output_a.weight"), 0);
+        if (!ta || check(ta, HDG, (int64_t)m->G * m->OL, 1)) return -1;
+        for (int k = 0; k < m->G; k++) {
+            if (alloc_mat(&l->wo_a[k], ta->type, HDG, m->OL, 1, olo, ohi, 0, 0)) return -1;
+            const size_t rb = l->wo_a[k].rb;
+            if (add_pend(m, &l->wo_a[k], ta, ta->off + (int64_t)((size_t)k * m->OL * rb), (size_t)m->OL * rb, 0)) return -1;
+        }
+        if (l->kv_src == il) {
+            if (load_mat(m, &l->cwkv, NM("attn_compressor_kv.weight"), E, D, 1, dlo, dhi) ||
+                (l->ratio > 1 && load_mat(m, &l->cwgate, NM("attn_compressor_gate.weight"), E, D, 1, dlo, dhi)) ||
+                load_mat(m, &l->iwk, NM("indexer.attn_k.weight"), D, m->ID, 1, wlo, whi))
+                return -1;
+            LF(l->cnorm, NM("attn_compressor_norm.weight"), D, 1);
+            LF(l->iknorm, NM("indexer.k_norm.weight"), m->ID, 1);
+        }
+        if (l->topk_src == il) {
+            if (load_mat(m, &l->iwq, NM("indexer.attn_q_b.weight"), QL, m->IH * m->ID, 1, iqlo, iqhi) ||
+                load_mat(m, &l->iproj, NM("indexer.proj.weight"), E, m->IH, 1, ilo, ihi))
+                return -1;
+        }
+        if (l->engram >= 0) {
+            if (load_mat(m, &l->ekv, NM("engram_kv.weight"), m->ecols * m->pd, E * (DS_HC + 1), 1, klo, khi)) return -1;
+            LF(l->egate, NM("engram_gate.weight"), E, DS_HC);
+        }
+        LF(l->attn_norm, NM("attn_norm.weight"), E, 1);
+        LF(l->q_norm, NM("attn_q_a_norm.weight"), QL, 1);
+        LF(l->kv_norm, NM("attn_kv_a_norm.weight"), D, 1);
+        LF(l->sinks, NM("attn_sinks.weight"), H, 1);
+        LF(l->hc_attn_fn, NM("hc_attn_fn.weight"), DS_HC * E, DS_MIX);
+        LF(l->hc_attn_base, NM("hc_attn_base.weight"), DS_MIX, 1);
+        LF(l->hc_attn_scale, NM("hc_attn_scale.weight"), 3, 1);
+        LF(l->hc_ffn_fn, NM("hc_ffn_fn.weight"), DS_HC * E, DS_MIX);
+        LF(l->hc_ffn_base, NM("hc_ffn_base.weight"), DS_MIX, 1);
+        LF(l->hc_ffn_scale, NM("hc_ffn_scale.weight"), 3, 1);
+        LF(l->ffn_norm, NM("ffn_norm.weight"), E, 1);
+        LF(l->probs_b, NM("exp_probs_b.bias"), m->NE, 1);
+#undef NM
+#undef NM2
+    }
+    return 0;
+}
+
+/* read every pending range, then a node-local copy of the small-tensor arena per group */
+static int finish(DsModel *m)
+{
+    if (load_flush(m)) return -1;
+    for (int gg = 0; gg < ds_g.ng; gg++) {
+        char *rep = (char *)ds_alloc_node(arena_used, ds_g.node[gg]);
+        if (!rep) return -1;
+        memcpy(rep, arena, arena_used);
+        m->sp_off[gg] = rep - arena;
+    }
+    return 0;
+}
+
 int ds_model_load(DsModel *m, const char *path)
 {
     memset(m, 0, sizeof *m);
@@ -414,21 +504,8 @@ int ds_model_load(DsModel *m, const char *path)
     m->nv = (int)tout->ne[1];
     if (G > H) { fprintf(stderr, "ds41: %d groups but only %d heads\n", G, H); return -1; }
     for (int gg = 0; gg < G; gg++) { m->h0[gg] = H * gg / G; m->h1[gg] = H * (gg + 1) / G; }
-    int qlo[DS_MAXG], qhi[DS_MAXG], alo[DS_MAXG], ahi[DS_MAXG], dlo[DS_MAXG], dhi[DS_MAXG], ilo[DS_MAXG], ihi[DS_MAXG];
-    int iqlo[DS_MAXG], iqhi[DS_MAXG], olo[DS_MAXG], ohi[DS_MAXG], elo[DS_MAXG], ehi[DS_MAXG], nlo[DS_MAXG], nhi[DS_MAXG];
-    int flo[DS_MAXG], fhi[DS_MAXG], vlo[DS_MAXG], vhi[DS_MAXG], klo[DS_MAXG], khi[DS_MAXG], wlo[DS_MAXG], whi[DS_MAXG];
-    for (int gg = 0; gg < G; gg++) { qlo[gg] = m->h0[gg] * D; qhi[gg] = m->h1[gg] * D; }
-    share(QL, alo, ahi);
-    share(D, dlo, dhi);
-    share(m->IH, ilo, ihi);
-    share(m->IH * m->ID, iqlo, iqhi);
-    share(m->OL, olo, ohi);
-    share(E, elo, ehi);
-    share(m->NE, nlo, nhi);
-    share(m->F, flo, fhi);
+    int vlo[DS_MAXG], vhi[DS_MAXG];
     share(m->nv, vlo, vhi);
-    share(E * (DS_HC + 1), klo, khi);
-    whole(m->ID, wlo, whi);
     arena_cap = (size_t)512 << 20;
     arena = (char *)malloc(arena_cap);
     arena_used = 0;
@@ -438,72 +515,89 @@ int ds_model_load(DsModel *m, const char *path)
         load_mat(m, &m->out, "output.weight", E, m->nv, 1, vlo, vhi))
         return -1;
     LF(m->out_norm, "output_norm.weight", E, 1);
-    const int HDG = H / m->G * D;
-    for (int il = 0; il < m->L; il++) {
-        DsLayer *l = &m->layer[il];
-        char n[160], n2[160];
-#define NM(s) (snprintf(n, sizeof n, "blk.%d.%s", il, s), n)
-#define NM2(s) (snprintf(n2, sizeof n2, "blk.%d.%s", il, s), n2)
-        if (load_mat(m, &l->wq_a, NM("attn_q_a.weight"), E, QL, 1, alo, ahi) ||
-            load_mat(m, &l->wq_b, NM("attn_q_b.weight"), QL, H * D, 1, qlo, qhi) ||
-            load_mat(m, &l->wkv, NM("attn_kv.weight"), E, D, 1, dlo, dhi) ||
-            load_mat(m, &l->wo_b, NM("attn_output_b.weight"), m->G * m->OL, E, 1, elo, ehi) ||
-            load_mat(m, &l->router, NM("ffn_gate_inp.weight"), E, m->NE, 1, nlo, nhi) ||
-            load_pair(m, &l->gate_up, NM("ffn_gate_exps.weight"), NM2("ffn_up_exps.weight"), E, m->F, m->NE, flo, fhi) ||
-            load_mat(m, &l->down, NM("ffn_down_exps.weight"), m->F, E, m->NE, elo, ehi) ||
-            load_pair(m, &l->sh_gu, NM("ffn_gate_shexp.weight"), NM2("ffn_up_shexp.weight"), E, m->F, 1, flo, fhi) ||
-            load_mat(m, &l->sh_down, NM("ffn_down_shexp.weight"), m->F, E, 1, elo, ehi))
-            return -1;
-        /* the grouped low-rank output: o-group k is rows [k OL, (k + 1) OL) of one [H D / G, G OL] tensor */
-        const DsTensor *ta = find(m, NM("attn_output_a.weight"), 0);
-        if (!ta || check(ta, HDG, (int64_t)m->G * m->OL, 1)) return -1;
-        for (int k = 0; k < m->G; k++) {
-            if (alloc_mat(&l->wo_a[k], ta->type, HDG, m->OL, 1, olo, ohi, 0, 0)) return -1;
-            const size_t rb = l->wo_a[k].rb;
-            if (add_pend(m, &l->wo_a[k], ta, ta->off + (int64_t)((size_t)k * m->OL * rb), (size_t)m->OL * rb, 0)) return -1;
-        }
-        if (l->kv_src == il) {
-            if (load_mat(m, &l->cwkv, NM("attn_compressor_kv.weight"), E, D, 1, dlo, dhi) ||
-                (l->ratio > 1 && load_mat(m, &l->cwgate, NM("attn_compressor_gate.weight"), E, D, 1, dlo, dhi)) ||
-                load_mat(m, &l->iwk, NM("indexer.attn_k.weight"), D, m->ID, 1, wlo, whi))
-                return -1;
-            LF(l->cnorm, NM("attn_compressor_norm.weight"), D, 1);
-            LF(l->iknorm, NM("indexer.k_norm.weight"), m->ID, 1);
-        }
-        if (l->topk_src == il) {
-            if (load_mat(m, &l->iwq, NM("indexer.attn_q_b.weight"), QL, m->IH * m->ID, 1, iqlo, iqhi) ||
-                load_mat(m, &l->iproj, NM("indexer.proj.weight"), E, m->IH, 1, ilo, ihi))
-                return -1;
-        }
-        if (l->engram >= 0) {
-            if (load_mat(m, &l->ekv, NM("engram_kv.weight"), m->ecols * m->pd, E * (DS_HC + 1), 1, klo, khi)) return -1;
-            LF(l->egate, NM("engram_gate.weight"), E, DS_HC);
-        }
-        LF(l->attn_norm, NM("attn_norm.weight"), E, 1);
-        LF(l->q_norm, NM("attn_q_a_norm.weight"), QL, 1);
-        LF(l->kv_norm, NM("attn_kv_a_norm.weight"), D, 1);
-        LF(l->sinks, NM("attn_sinks.weight"), H, 1);
-        LF(l->hc_attn_fn, NM("hc_attn_fn.weight"), DS_HC * E, DS_MIX);
-        LF(l->hc_attn_base, NM("hc_attn_base.weight"), DS_MIX, 1);
-        LF(l->hc_attn_scale, NM("hc_attn_scale.weight"), 3, 1);
-        LF(l->hc_ffn_fn, NM("hc_ffn_fn.weight"), DS_HC * E, DS_MIX);
-        LF(l->hc_ffn_base, NM("hc_ffn_base.weight"), DS_MIX, 1);
-        LF(l->hc_ffn_scale, NM("hc_ffn_scale.weight"), 3, 1);
-        LF(l->ffn_norm, NM("ffn_norm.weight"), E, 1);
-        LF(l->probs_b, NM("exp_probs_b.bias"), m->NE, 1);
-#undef NM
-#undef NM2
-    }
-    if (load_flush(m)) return -1;
-    for (int gg = 0; gg < G; gg++) {
-        char *rep = (char *)ds_alloc_node(arena_used, ds_g.node[gg]);
-        if (!rep) return -1;
-        memcpy(rep, arena, arena_used);
-        m->sp_off[gg] = rep - arena;
-    }
+    if (load_layers(m)) return -1;
+    if (finish(m)) return -1;
     printf("ds41: %s | layers %d E %d heads %d x %d (rope %d) q_lora %d o %dx%d | experts %d top%d ff %d | swa %d topk %d | "
            "engram %d x %d cols | vocab %d | %.2f GB\n", g->arch, m->L, E, H, D, m->NR, QL, m->G, m->OL, m->NE, m->K, m->F,
            m->swa, m->topk, m->ne, m->ecols, m->nv, m->bytes / 1e9);
+    return 0;
+}
+
+int ds_draft_load(DsModel *m, const DsModel *t, const char *path)
+{
+    memset(m, 0, sizeof *m);
+    if (ds_gguf_open(&m->g, path)) return -1;
+    DsGguf *g = &m->g;
+    if (strcmp(g->arch, "dflash")) { fprintf(stderr, "ds41: draft architecture '%s', want dflash\n", g->arch); return -1; }
+    m->is_draft = 1;
+    m->L = (int)NUM("block_count", 0);
+    m->E = (int)NUM("embedding_length", 0);
+    m->H = (int)NUM("attention.head_count", 0);
+    m->D = (int)NUM("attention.key_length", 0);
+    m->NR = (int)NUM("rope.dimension_count", 0);
+    m->QL = (int)NUM("attention.q_lora_rank", 0);
+    m->G = (int)NUM("attention.output_group_count", 0);
+    m->OL = (int)NUM("attention.output_lora_rank", 0);
+    m->NE = (int)NUM("expert_count", 0);
+    m->K = (int)NUM("expert_used_count", 0);
+    m->F = (int)NUM("expert_feed_forward_length", 0);
+    m->swa = (int)NUM("attention.sliding_window", 0);
+    m->iters = (int)NUM("hyper_connection.sinkhorn_iterations", 0);
+    m->eps = (float)NUM("attention.layer_norm_rms_epsilon", 0);
+    m->hc_eps = (float)NUM("hyper_connection.epsilon", 0);
+    m->wscale = (float)NUM("expert_weights_scale", 1.0);
+    m->wnorm = (int)NUM("expert_weights_norm", 0);
+    m->base = (float)NUM("rope.freq_base", 10000);
+    m->block = (int)NUM("block_size", 0);
+    m->noise = (int)ds_gguf_num(&t->g, "dspark.noise_token_id", -1);
+    m->topk = DS_MAXT;   /* attention key chunks: window + block */
+    m->cand_src = -1;
+    const DsKv *ce = arr(g, "swiglu_clamp_exp", m->L), *cs = arr(g, "swiglu_clamp_shexp", m->L), *ratios = arr(g, "attention.compress_ratios", m->L);
+    const DsKv *tl = arr(g, "target_layers", 1);
+    if (m->L <= 0 || m->L > DS_MAXL || m->E != t->E || m->H != t->H || m->D != t->D || m->NR != t->NR || m->QL != t->QL ||
+        m->G != t->G || m->OL != t->OL || m->K <= 0 || m->K > DS_MAX_TOPK || m->NE < m->K || m->F % 256 || m->swa <= 0 ||
+        m->iters < 1 || m->eps <= 0 || m->block < 2 || m->noise < 0 || m->noise >= t->nv || !ce || !tl ||
+        (int)NUM("hyper_connection.count", 0) != DS_HC) {
+        fprintf(stderr, "ds41: draft metadata does not match the target\n");
+        return -1;
+    }
+    for (int i = 0; i < tl->na && i < 8; i++) m->target[m->ntarget++] = (int)tl->a[i];
+    if (m->ntarget != t->ntarget) { fprintf(stderr, "ds41: draft target layers differ from the target's\n"); return -1; }
+    m->layer = (DsLayer *)calloc((size_t)m->L, sizeof(DsLayer));
+    if (!m->layer) return -1;
+    for (int il = 0; il < m->L; il++) {
+        DsLayer *l = &m->layer[il];
+        if (ratios && ratios->a[il]) { fprintf(stderr, "ds41: draft layer %d is compressed\n", il); return -1; }
+        l->kv_src = l->topk_src = l->engram = -1;
+        l->clamp_e = (float)ce->af[il];
+        l->clamp_s = cs ? (float)cs->af[il] : l->clamp_e;
+    }
+    m->nv = t->nv;
+    m->embd = t->embd;
+    m->out = t->out;
+    memcpy(m->h0, t->h0, sizeof m->h0);
+    memcpy(m->h1, t->h1, sizeof m->h1);
+    m->freqs[0] = m->freqs[1] = m->freqs[2] = rope_freqs(m, 0);
+    arena_cap = (size_t)128 << 20;
+    arena = (char *)malloc(arena_cap);
+    arena_used = 0;
+    int elo[DS_MAXG], ehi[DS_MAXG], vlo[DS_MAXG], vhi[DS_MAXG];
+    share(m->E, elo, ehi);
+    share(m->nv, vlo, vhi);
+    const DsTensor *w1 = find(m, "markov_w1.weight", 0);
+    if (!w1) return -1;
+    const int MR = (int)w1->ne[0];
+    if (load_mat(m, &m->fc, "fc.weight", m->ntarget * m->E, m->E, 1, elo, ehi) ||
+        load_mat(m, &m->mk1, "markov_w1.weight", MR, m->nv, 1, NULL, NULL) ||
+        load_mat(m, &m->mk2, "markov_w2.weight", MR, m->nv, 1, vlo, vhi))
+        return -1;
+    if (!(m->out_norm = load_f32(m, "output_norm.weight", m->E, 1, 0)) ||
+        !(m->enc_norm = load_f32(m, "enc.output_norm.weight", m->E, 1, 0)))
+        return -1;
+    m->conf = load_f32(m, "conf_proj.weight", m->E + MR, 1, 1);
+    if (load_layers(m) || finish(m)) return -1;
+    printf("ds41: draft %s | %d stages, experts %d top%d, block %d, noise %d, markov rank %d | %.2f GB\n", g->arch, m->L,
+           m->NE, m->K, m->block, m->noise, MR, m->bytes / 1e9);
     return 0;
 }
 

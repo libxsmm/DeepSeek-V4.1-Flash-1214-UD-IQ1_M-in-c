@@ -14,7 +14,8 @@ per_socket=$((nodes / sockets))
 s0_nodes=$(seq -s, 0 $((per_socket - 1)))
 s0_cores=$(lscpu -p=CORE,SOCKET | grep -v '^#' | awk -F, '$2==0' | sort -u | wc -l)
 all_cores=$(lscpu -p=CORE | grep -v '^#' | sort -u | wc -l)
-K="${KERNELS:-roof:0 f32:4608 q8_0:4608 q6_k:4608 q6_k:6144 iq2_xs:4608 iq2_xs:4608:q8 iq3_xxs:2304 iq3_xxs:2304:q8 iq3_xxs:4608 iq3_xxs:4608:q8 iq4_xs:2304 iq4_xs:2304:q8}"
+# DeepSeek-V4.1 UD-Q2_K_XL shapes: trunk rows of 5120 / 1280 / 8192, expert gate+up 5120, down 2304
+K="${KERNELS:-roof:0 f32:5120 bf16:5120 q8_0:5120 q8_0:5120:q8 q8_0:1280:q8 q6_k:5120:q8 q6_k:8192:q8 iq2_xxs:5120:q8 iq2_xs:5120:q8 iq2_s:5120:q8 iq3_xxs:5120:q8 iq3_xxs:2304:q8 iq3_s:2304:q8 mxfp4:2304:q8 mxfp4:2304}"
 run() {   # label threads numactl-args...
     local lab=$1 nt=$2; shift 2
     for k in $K; do

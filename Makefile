@@ -15,7 +15,7 @@ CFLAGS  ?= -O3 $(ARCH) -fopenmp -ffp-contract=off -std=gnu11 -Wall -Wextra -Wno-
 CPPFLAGS += -Isrc -Ithird_party
 LDLIBS  += -fopenmp -lnuma -lm
 
-SRC  := src/gq.c src/gguf.c src/team.c src/load.c src/forward.c
+SRC  := src/gq.c src/gguf.c src/team.c src/load.c src/forward.c src/dspark.c
 OBJ  := $(SRC:src/%.c=$(BUILD)/%.o)
 
 all: $(BIN)/ds41
@@ -36,14 +36,15 @@ $(BUILD) $(BIN):
 	mkdir -p $@
 
 TINY := tests/fixtures/tiny_v512.gguf
+DRAFT := tests/fixtures/tiny_draft.gguf
 IDS  := 5,17,300,42,7,99,1,250,511,3,64,128,200,13,77,400,2,8,16,32,64,333
 IDS_LONG := $(shell seq -s, 1 3 180)
 RUN  = $(BIN)/ds41 $(TINY) --gen 1
 
-$(TINY):
-	mkdir -p tests/fixtures && $(PYTHON) tools/ds41_tiny.py $@ --vocab 512
+$(TINY) $(DRAFT):
+	mkdir -p tests/fixtures && $(PYTHON) tools/ds41_tiny.py $(TINY) --vocab 512 --draft $(DRAFT)
 
-test: $(BIN)/test_gq $(BIN)/ds41 $(TINY)
+test: $(BIN)/test_gq $(BIN)/ds41 $(TINY) $(DRAFT)
 	$(BIN)/test_gq
 	$(PYTHON) tools/ds41_ref.py $(TINY) $(BUILD)/tiny_ref --ids $(IDS) --taps > /dev/null
 	OMP_NUM_THREADS=1 DS_Q8=0 DS_PREFILL_T=1 $(RUN) --ids $(IDS) --all $(BUILD)/tiny_t1 --taps $(BUILD)/tiny_t1 > /dev/null
@@ -62,6 +63,9 @@ test: $(BIN)/test_gq $(BIN)/ds41 $(TINY)
 	$(PYTHON) tools/ds41_ref.py $(TINY) $(BUILD)/tiny_long_ref --ids $(IDS_LONG) > /dev/null
 	OMP_NUM_THREADS=5 DS_GROUPS=2 DS_Q8=0 $(RUN) --ids $(IDS_LONG) --all $(BUILD)/tiny_long > /dev/null
 	$(PYTHON) tools/cmp_logits.py $(BUILD)/tiny_long.all.f32 $(BUILD)/tiny_long_ref.all.f32 --vocab 512 --tol-cos 0.99999 | tail -1
+	for Q in 0 1; do OMP_NUM_THREADS=6 DS_GROUPS=2 DS_Q8=$$Q $(BIN)/ds41 $(TINY) --ids $(IDS) --gen 40 | grep "^greedy" > $(BUILD)/plain$$Q.txt; \
+	  OMP_NUM_THREADS=6 DS_GROUPS=2 DS_Q8=$$Q $(BIN)/ds41 $(TINY) --ids $(IDS) --gen 40 --dspark $(DRAFT) --dspark-n 3 | grep "^greedy" > $(BUILD)/spec$$Q.txt; \
+	  cmp $(BUILD)/plain$$Q.txt $(BUILD)/spec$$Q.txt || exit 1; done && echo "DSpark speculative decode (exact, int8): tokens identical to plain greedy"
 	@echo "make test: OK"
 
 clean:

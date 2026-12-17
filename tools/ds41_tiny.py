@@ -91,8 +91,8 @@ def primes_above(start, n):
 
 
 class Tiny:
-    def __init__(self, path, rng, as_f32=False):
-        self.w = gguf.GGUFWriter(path, ARCH)
+    def __init__(self, path, rng, as_f32=False, arch=ARCH):
+        self.w = gguf.GGUFWriter(path, arch)
         self.rng = rng
         self.as_f32 = as_f32
 
@@ -127,6 +127,7 @@ def main():
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--embd", type=int, default=CFG["n_embd"], help="embedding length (multiple of 256)")
     ap.add_argument("--f32", action="store_true", help="store every weight but the engram table as F32 (same values)")
+    ap.add_argument("--draft", help="also write a tiny DSpark drafter GGUF here")
     a = ap.parse_args()
     c = dict(CFG, n_embd=a.embd)
     rng = np.random.default_rng(a.seed)
@@ -281,6 +282,89 @@ def main():
     w.write_tensors_to_file()
     w.close()
     print(f"wrote {a.out}: vocab {nv}, {L} layers, engram table {nrows} rows")
+    if a.draft:
+        write_draft(a.draft, c, np.random.default_rng(a.seed + 1), nv)
+
+
+def write_draft(path, c, rng, nv):
+    """A tiny DSpark drafter (arch dflash): 3 window-only stages, MXFP4 experts, fc over the
+    target features, Markov head; borrows the target's embedding and lm_head."""
+    t = Tiny(path, rng, arch="dflash")
+    w = t.w
+    E, H, D, NR, QL, G, OL, F = c["n_embd"], c["n_head"], c["head_dim"], c["n_rot"], c["q_lora"], c["o_groups"], c["o_lora"], c["n_ff"]
+    HC, NS, NE, MR, nt = c["hc"], 3, 8, 256, len(c["dspark_targets"])
+    p = "dflash"
+    w.add_uint32(f"{p}.block_count", NS)
+    w.add_uint32(f"{p}.context_length", 1 << 20)
+    w.add_uint32(f"{p}.embedding_length", E)
+    w.add_uint32(f"{p}.feed_forward_length", F)
+    w.add_uint32(f"{p}.attention.head_count", H)
+    w.add_uint32(f"{p}.attention.head_count_kv", 1)
+    w.add_uint32(f"{p}.attention.key_length", D)
+    w.add_uint32(f"{p}.attention.value_length", D)
+    w.add_uint32(f"{p}.rope.dimension_count", NR)
+    w.add_float32(f"{p}.rope.freq_base", c["rope_base"])
+    w.add_float32(f"{p}.attention.layer_norm_rms_epsilon", c["eps"])
+    w.add_uint32(f"{p}.attention.q_lora_rank", QL)
+    w.add_uint32(f"{p}.attention.sliding_window", c["n_swa"])
+    w.add_uint32(f"{p}.expert_count", NE)
+    w.add_uint32(f"{p}.expert_used_count", 3)
+    w.add_uint32(f"{p}.expert_feed_forward_length", F)
+    w.add_uint32(f"{p}.expert_shared_count", 1)
+    w.add_float32(f"{p}.expert_weights_scale", c["wscale"])
+    w.add_bool(f"{p}.expert_weights_norm", True)
+    w.add_uint32(f"{p}.expert_gating_func", 4)
+    w.add_key_value(f"{p}.swiglu_clamp_exp", [c["clamp"]] * NS, VT.ARRAY, VT.FLOAT32)
+    w.add_key_value(f"{p}.swiglu_clamp_shexp", [c["clamp"]] * NS, VT.ARRAY, VT.FLOAT32)
+    w.add_uint32(f"{p}.attention.output_group_count", G)
+    w.add_uint32(f"{p}.attention.output_lora_rank", OL)
+    w.add_key_value(f"{p}.attention.compress_ratios", [0] * NS, VT.ARRAY, VT.UINT32)
+    w.add_uint32(f"{p}.hyper_connection.count", HC)
+    w.add_uint32(f"{p}.hyper_connection.sinkhorn_iterations", c["sinkhorn"])
+    w.add_float32(f"{p}.hyper_connection.epsilon", c["hc_eps"])
+    w.add_bool(f"{p}.hyper_connection.single_pass", True)
+    w.add_uint32(f"{p}.block_size", 5)
+    w.add_key_value(f"{p}.target_layers", c["dspark_targets"], VT.ARRAY, VT.UINT32)
+    w.add_bool(f"{p}.sample_from_anchor", True)
+    w.add_bool(f"{p}.has_confidence_head", True)
+    s_in = 1.0 / math.sqrt(E)
+    norm = lambda n: 1.0 + 0.1 * rng.standard_normal(n)  # noqa: E731
+    mix = (2 + HC) * HC
+    t.q("fc.weight", [nt * E, E], Q.Q8_0, 1.0 / math.sqrt(nt * E))
+    t.f32("enc.output_norm.weight", [E], norm(E))
+    t.f32("output_norm.weight", [E], norm(E))
+    t.bf16("markov_w1.weight", [MR, nv], rng.standard_normal((nv, MR)))
+    t.bf16("markov_w2.weight", [MR, nv], rng.standard_normal((nv, MR)) * 0.5 / math.sqrt(MR))
+    t.f32("conf_proj.weight", [E + MR, 1], rng.standard_normal(E + MR) * 0.05)
+    for il in range(NS):
+        b = f"blk.{il}."
+        t.f32(b + "attn_norm.weight", [E], norm(E))
+        t.f32(b + "attn_sinks.weight", [H], rng.standard_normal(H))
+        t.q(b + "attn_q_a.weight", [E, QL], Q.Q8_0, s_in)
+        t.f32(b + "attn_q_a_norm.weight", [QL], norm(QL))
+        t.q(b + "attn_q_b.weight", [QL, H * D], Q.Q8_0, 3.0 / math.sqrt(QL))
+        t.q(b + "attn_kv.weight", [E, D], Q.Q8_0, s_in)
+        t.f32(b + "attn_kv_a_norm.weight", [D], 2.0 * norm(D))
+        t.q(b + "attn_output_a.weight", [H * D // G, G * OL], Q.Q8_0, 1.0 / math.sqrt(H * D // G))
+        t.q(b + "attn_output_b.weight", [G * OL, E], Q.Q8_0, 1.0 / math.sqrt(G * OL))
+        for k in ("attn", "ffn"):
+            t.f32(b + f"hc_{k}_fn.weight", [HC * E, mix], rng.standard_normal((mix, HC * E)) / math.sqrt(HC * E))
+            t.f32(b + f"hc_{k}_base.weight", [mix], rng.standard_normal(mix) * 0.5)
+            t.f32(b + f"hc_{k}_scale.weight", [3], rng.uniform(0.5, 2.0, 3))
+        t.f32(b + "ffn_gate_inp.weight", [E, NE], rng.standard_normal((NE, E)) * s_in)
+        t.f32(b + "exp_probs_b.bias", [NE], rng.standard_normal(NE) * 0.3)
+        t.f32(b + "ffn_norm.weight", [E], norm(E))
+        t.q(b + "ffn_gate_exps.weight", [E, F, NE], Q.MXFP4, 2.0 * s_in)
+        t.q(b + "ffn_up_exps.weight", [E, F, NE], Q.MXFP4, 2.0 * s_in)
+        t.q(b + "ffn_down_exps.weight", [F, E, NE], Q.MXFP4, 1.0 / math.sqrt(F))
+        t.q(b + "ffn_gate_shexp.weight", [E, F], Q.Q8_0, 2.0 * s_in)
+        t.q(b + "ffn_up_shexp.weight", [E, F], Q.Q8_0, 2.0 * s_in)
+        t.q(b + "ffn_down_shexp.weight", [F, E], Q.Q8_0, 1.0 / math.sqrt(F))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    print(f"wrote {path}: DSpark draft, {NS} stages, {NE} experts")
 
 
 if __name__ == "__main__":

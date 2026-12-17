@@ -2,10 +2,12 @@
 /* main.c - ds41 CLI: greedy decode from token ids.
  *
  *   ds41 MODEL.gguf --ids 1,2,3 [--gen N] [--ctx N] [--all OUT] [--logits OUT] [--taps OUT]
+ *                   [--dspark DRAFT.gguf [--dspark-n N]]
  *
  * --all OUT     OUT.all.f32: logits of every prompt position [n_prompt][n_vocab]
  * --logits OUT  OUT.f32: logits after the prompt; OUT.f32.<s>: after greedy step s
  * --taps OUT    OUT.taps.f32: DSpark target features of every prompt position [n][ntarget][E]
+ * --dspark      speculative greedy decode with the DSpark drafter, N drafts per verify sweep
  * DS_PROF=1     per-phase decode profile; DS_Q8=0 exact fp32 activations (default int8 on VNNI)
  * DS_PREFILL_T  prompt tokens per sweep (1..DS_MAXT); DS_BENCH_T=1 sweep cost by T */
 #include <stdio.h>
@@ -13,6 +15,7 @@
 #include <string.h>
 
 #include "ds41.h"
+#include "dspark.h"
 #include "gq.h"
 #include "team.h"
 
@@ -62,8 +65,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: %s MODEL.gguf --ids 1,2,3 [--gen N] [--ctx N] [--all OUT] [--logits OUT] [--taps OUT]\n", argv[0]);
         return 2;
     }
-    const char *path = argv[1], *ids = NULL, *all = NULL, *lgo = NULL, *tpo = NULL;
-    int gen = 8, ctx = 4096;
+    const char *path = argv[1], *ids = NULL, *all = NULL, *lgo = NULL, *tpo = NULL, *dsp = NULL;
+    int gen = 8, ctx = 4096, dsp_n = 3;
     for (int i = 2; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--ids")) ids = argv[i + 1];
         else if (!strcmp(argv[i], "--gen")) gen = atoi(argv[i + 1]);
@@ -71,6 +74,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--all")) all = argv[i + 1];
         else if (!strcmp(argv[i], "--logits")) lgo = argv[i + 1];
         else if (!strcmp(argv[i], "--taps")) tpo = argv[i + 1];
+        else if (!strcmp(argv[i], "--dspark")) dsp = argv[i + 1];
+        else if (!strcmp(argv[i], "--dspark-n")) dsp_n = atoi(argv[i + 1]);
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (!ids) { fprintf(stderr, "--ids is required\n"); return 2; }
@@ -87,8 +92,16 @@ int main(int argc, char **argv)
     const double t1 = ds_now();
     printf("load %.1f s, %d threads\n", t1 - t0, omp_get_max_threads());
     if (np + gen > ctx) ctx = np + gen;
+    if (dsp) ctx += DS_MAXT;
     DsState *s = ds_state_new(&m, ctx);
     if (!s) return 1;
+    DsDraft *dr = NULL;
+    if (dsp) {
+        if (!(dr = ds_draft_open(&m, dsp, ctx))) return 1;
+        if (dsp_n < 1) dsp_n = 1;
+        if (dsp_n > ds_draft_block(dr) - 1) dsp_n = ds_draft_block(dr) - 1;
+        if (dsp_n > DS_MAXT - 1) dsp_n = DS_MAXT - 1;
+    }
     float *alll = all ? (float *)malloc(sizeof(float) * (size_t)np * m.nv) : NULL;
     float *taps = (float *)malloc(sizeof(float) * (size_t)DS_MAXT * (m.ntarget + 1) * m.E);
     float *tapall = tpo ? (float *)malloc(sizeof(float) * (size_t)np * (m.ntarget + 1) * m.E) : NULL;
@@ -103,7 +116,8 @@ int main(int argc, char **argv)
         const int n = np - i < pt ? np - i : pt;
         float *lr[DS_MAXT];
         for (int t = 0; t < n; t++) lr[t] = all || i + t == np - 1 ? rows + (size_t)t * m.nv : NULL;
-        if (ds_forward_n(&m, s, tok + i, n, lr, tpo ? taps : NULL) != 0) { fprintf(stderr, "forward failed at %d\n", i); return 1; }
+        if (ds_forward_n(&m, s, tok + i, n, lr, tpo || dr ? taps : NULL) != 0) { fprintf(stderr, "forward failed at %d\n", i); return 1; }
+        if (dr && ds_draft_context(dr, taps, n, i) != 0) { fprintf(stderr, "draft context failed at %d\n", i); return 1; }
         for (int t = 0; t < n; t++) if (all) memcpy(alll + (size_t)(i + t) * m.nv, lr[t], sizeof(float) * m.nv);
         if (tpo) memcpy(tapall + (size_t)i * m.ntarget * m.E, taps, sizeof(float) * (size_t)n * m.ntarget * m.E);
         if (i + n == np) lg = lr[n - 1];
@@ -119,7 +133,51 @@ int main(int argc, char **argv)
     printf("greedy:");
     fflush(stdout);
     double td = 0;
-    for (int stp = 0; stp < gen; stp++) {
+    if (dr) {
+        /* speculative greedy decode: draft from the pending token y at pos, verify [y, d...] in
+         * one sweep, keep the agreeing prefix and the target's next token, feed the draft the
+         * committed positions, rewind the rest (free: positional state) */
+        int y = argmax(lg, m.nv), done = 1, pos = np;
+        long nblk = 0, nacc = 0;
+        double tsw = 0, tac = 0;
+        printf(" %d", y);
+        const double a = ds_now();
+        while (done < gen) {
+            int dft[DS_MAXT], tt[DS_MAXT];
+            const int nd = ds_draft_propose(dr, y, pos, dsp_n, dft);
+            const int n = nd > 0 ? nd : 0;
+            float *lr[DS_MAXT];
+            tt[0] = y;
+            for (int t = 0; t < n; t++) tt[t + 1] = dft[t];
+            for (int t = 0; t <= n; t++) lr[t] = rows + (size_t)t * m.nv;
+            const double ts = ds_now();
+            if (ds_forward_n(&m, s, tt, n + 1, lr, taps) != 0) { fprintf(stderr, "\nverify failed\n"); return 1; }
+            const double tq = ds_now();
+            int am[DS_MAXT], acc = 0;
+            ds_argmax_rows(lr, n + 1, m.nv, am);
+            while (acc < n && am[acc] == dft[acc]) acc++;
+            tsw += tq - ts;
+            tac += ds_now() - tq;
+            if (ds_draft_context(dr, taps, acc + 1, pos) != 0) { fprintf(stderr, "\ndraft context failed\n"); return 1; }
+            pos += acc + 1;
+            ds_state_set_pos(s, pos);
+            nblk++; nacc += acc;
+            for (int t = 0; t < acc && done < gen; t++, done++) printf(" %d", dft[t]);
+            y = am[acc];
+            if (done < gen) { printf(" %d", y); done++; }
+            fflush(stdout);
+        }
+        td = ds_now() - a;
+        long bl, dd;
+        double tc, tdr;
+        ds_draft_stats(dr, &bl, &dd, &tc, &tdr);
+        printf("\ndspark: %ld blocks of %d drafts, %.2f accepted/block (%.1f%%), %.2f tokens/sweep, "
+               "draft %.2f ms/block, context %.2f ms/block, verify sweep %.2f ms/block, accept %.2f ms/block\n", nblk, dsp_n,
+               (double)nacc / nblk, 100.0 * nacc / ((double)nblk * dsp_n), (double)(nacc + nblk) / nblk, 1e3 * tdr / bl,
+               1e3 * tc / bl, 1e3 * tsw / nblk, 1e3 * tac / nblk);
+        gen = done;
+    }
+    for (int stp = 0; !dr && stp < gen; stp++) {
         const int nx = argmax(lg, m.nv);
         printf(" %d", nx);
         fflush(stdout);

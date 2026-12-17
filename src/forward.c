@@ -51,7 +51,7 @@ const char *const ds_prof_name[DSP_N] = {
 enum { GA_PROJ, GA_IQ, GA_O, GA_OA, GA_AO, GA_RL, GA_ACT, GA_Y, GA_EKV, NGATH };
 
 /* per-token buffers ([DS_MAXT][size] each; a token's view offsets them by t * size) */
-#define TOKF(X) X(xs) X(xx) X(xn) X(qa) X(qr) X(kvr) X(ckv) X(cgt) X(iw) X(q) X(iq) X(o) X(oa) X(ao) X(rl) \
+#define TOKF(X) X(xs) X(xx) X(xn) X(qa) X(qr) X(kvr) X(ckv) X(cgt) X(kb) X(iw) X(q) X(iq) X(o) X(oa) X(ao) X(rl) \
                 X(act) X(y) X(ekv) X(erow) X(mixp) X(ssp) X(stE) X(est) X(dxn) X(dqr) X(doq) X(doa) X(dact) X(der) X(sc)
 #define TOKQ(X) X(xnq) X(qrq) X(oq) X(oaq) X(actq) X(erq) X(cand)
 typedef struct {
@@ -122,7 +122,7 @@ DsState *ds_state_new_slack(const DsModel *m, int ctx, int swa_slack)
     s->logits = (float *)ds_alloc_node(sizeof(float) * (size_t)m->nv, -1);
     TokStride *ts = &s->ts;
     ts->xs = (size_t)DS_HC * E; ts->xx = ts->xn = ts->ao = ts->y = E;
-    ts->qa = ts->qr = m->QL; ts->kvr = ts->ckv = ts->cgt = D; ts->iw = 64;
+    ts->qa = ts->qr = m->QL; ts->kvr = ts->ckv = ts->cgt = ts->kb = D; ts->iw = 64;
     ts->q = ts->o = HD; ts->iq = (size_t)m->IH * m->ID; ts->oa = (size_t)m->G * m->OL; ts->rl = m->NE;
     ts->act = (size_t)(m->K + 1) * m->F; ts->ekv = (size_t)(DS_HC + 1) * E; ts->erow = (size_t)(m->ecols ? m->ecols : 1) * (m->pd ? m->pd : CH);
     ts->mixp = (size_t)nfc * DS_MIX; ts->ssp = nfc; ts->stE = nch; ts->est = (size_t)3 * nfc;
@@ -454,7 +454,9 @@ static void pair_act(const DsMat *w, int e, int g, int f0, int f1, int T, const 
 }
 
 /* ------------------------------------------------------------------ forward */
-int ds_forward_n(const DsModel *m, DsState *s, const int *tok, int T, float *const *lrow, float *taps)
+/* blk: DSpark draft block at positions pos.. (not committed): queries see the last committed
+ * window rows (positions < pos) and every block row, which stay out of the ring */
+static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const *lrow, float *taps, int blk)
 {
     const int E = m->E, H = m->H, D = m->D, QL = m->QL, F = m->F, K = m->K, NR2 = m->NR / 2, ID = m->ID, IH = m->IH;
     const int HD = H * D, nch = E / CH, nfc = DS_HC * nch, G = ds_g.ng, pos = s->pos, HDG = H / m->G * D;
@@ -674,7 +676,7 @@ int ds_forward_n(const DsModel *m, DsState *s, const int *tok, int T, float *con
                         if (q8_tr & TQ_QB)
                             for (int c = 0; c < QL / CH; c++) ds_quant_x(v->qrq + c * CH, v->dqr + c, v->qr + c * CH, CH);
                     } else {
-                        float *kr = win + (size_t)(p % cap) * D;
+                        float *kr = blk ? v->kb : win + (size_t)(p % cap) * D;
                         rmsnorm(kr, v->kvr, P(l->kv_norm), D, m->eps);
                         rope_tail(kr, D, NR2, p, fr, 1.0f);
                         if (src == il) {
@@ -811,8 +813,8 @@ int ds_forward_n(const DsModel *m, DsState *s, const int *tok, int T, float *con
             off[0] = 0;
             for (int t = 0; t < T; t++) {
                 const int p = pos + t;
-                nw[t] = p + 1 < m->swa ? p + 1 : m->swa;
-                nk[t] = nw[t] + (r ? b->nsel[t] : 0);
+                nw[t] = blk ? (pos < m->swa ? pos : m->swa) : p + 1 < m->swa ? p + 1 : m->swa;
+                nk[t] = nw[t] + (blk ? T : r ? b->nsel[t] : 0);
                 ckn[t] = (nk[t] + AK - 1) / AK;
                 off[t + 1] = off[t] + ckn[t] * nhb;
             }
@@ -828,7 +830,8 @@ int ds_forward_n(const DsModel *m, DsState *s, const int *tok, int T, float *con
                         const int k0 = ck * AK, k1 = k0 + AK < nk[t] ? k0 + AK : nk[t];
                         const float *kp[AK];
                         for (int k = k0; k < k1; k++)
-                            kp[k - k0] = k < nw[t] ? win + (size_t)((p - nw[t] + 1 + k) % cap) * D
+                            kp[k - k0] = blk ? (k < nw[t] ? win + (size_t)((pos - nw[t] + k) % cap) * D : bt[k - nw[t]].kb)
+                                       : k < nw[t] ? win + (size_t)((p - nw[t] + 1 + k) % cap) * D
                                                    : cmp + (size_t)b->sel[(size_t)t * m->topk + (k - nw[t])] * D;
                         for (int hh = ha; hh < hz; hh++) {
                             float qv[1024], sv[AK], acc[1024];
@@ -1171,7 +1174,95 @@ int ds_forward_n(const DsModel *m, DsState *s, const int *tok, int T, float *con
 #undef P
 #undef XQS
     }
-    s->pos = pos + T;
+    if (!blk) s->pos = pos + T;
+    return 0;
+}
+
+int ds_forward_n(const DsModel *m, DsState *s, const int *tok, int T, float *const *lrow, float *taps)
+{
+    return fwd(m, s, tok, T, lrow, taps, 0);
+}
+
+int ds_forward_block(const DsModel *m, DsState *s, int pos, const int *tok, int T, float *const *lrow)
+{
+    const int p0 = s->pos;
+    s->pos = pos;
+    const int rc = fwd(m, s, tok, T, lrow, NULL, 1);
+    s->pos = p0;
+    return rc;
+}
+
+/* DSpark context: the target features of committed positions pos0 .. pos0 + n - 1 through fc and
+ * enc_norm (main_x), then every stage's kv_norm(wkv(main_x)), roped, into its window ring */
+int ds_draft_inject(const DsModel *m, DsState *s, const float *taps, int n, int pos0)
+{
+    const int E = m->E, D = m->D, nch = E / CH, G = ds_g.ng, NR2 = m->NR / 2, nf = m->ntarget * E;
+    if (n < 1 || n > DS_MAXT || m->L > 3 || !m->is_draft) return -1;
+    int elo[DS_MAXG], ehi[DS_MAXG], dlo[DS_MAXG], dhi[DS_MAXG];
+    for (int g = 0; g < G; g++) {
+        elo[g] = m->fc.lo[g]; ehi[g] = m->fc.hi[g];
+        dlo[g] = m->layer[0].wkv.lo[g]; dhi[g] = m->layer[0].wkv.hi[g];
+    }
+    const uint64_t seq0 = ++s->step * 4096;
+    for (int g = 0; g < G; g++) s->arr[g].v = 0;
+#pragma omp parallel
+    {
+        const int tid = ds_tid();
+        const Me me = { ds_g.grp[tid], ds_g.rank[tid], ds_g.nth[ds_g.grp[tid]] };
+        const int g = me.g;
+        int narr = 0;
+        uint64_t seq = seq0;
+        double tp_ = 0;
+        GBuf bt[DS_MAXT];
+        for (int t = 0; t < n; t++) bt[t] = tview(s, g, t);
+#define P(p) DS_P(m, g, p)
+        {
+            const float *X[DS_MAXT];
+            float *Y[DS_MAXT];
+            for (int t = 0; t < n; t++) { X[t] = taps + (size_t)t * nf; Y[t] = bt[t].xx; }
+            Job jb[1] = { { &m->fc, 0, X, NULL, NULL, Y, NULL } };
+            ds_run_jobs(jb, 1, n, &me);
+            const size_t bo[1] = { OFF(xx) };
+            const int *lo_[1] = { elo }, *hi_[1] = { ehi }, ns_[1] = { n }, st_[1] = { (int)s->ts.xx };
+            GATHERV(DSP_PROJ, GA_AO, 1, bo, lo_, hi_, ns_, st_);
+        }
+        for (int x = 0; x < n * nch; x++)
+            if (own(x, n * nch, &me)) {
+                const int t = x / nch, c = x % nch;
+                bt[t].stE[c] = dotf(bt[t].xx + c * CH, bt[t].xx + c * CH, CH);
+            }
+        SYNC(DSP_PROJ);
+        for (int x = 0; x < n * nch; x++)
+            if (own(x, n * nch, &me)) {
+                const int t = x / nch, c = x % nch, i0 = c * CH;
+                const float iv = 1.0f / sqrtf(red(bt[t].stE, 0, nch) / (float)E + m->eps);
+                const float *wn = P(m->enc_norm);
+                for (int i = i0; i < i0 + CH; i++) bt[t].xn[i] = bt[t].xx[i] * iv * wn[i];
+            }
+        SYNC(DSP_PROJ);
+        {
+            const float *X[DS_MAXT];
+            float *Y[3][DS_MAXT];
+            for (int t = 0; t < n; t++) { X[t] = bt[t].xn; Y[0][t] = bt[t].kvr; Y[1][t] = bt[t].ckv; Y[2][t] = bt[t].cgt; }
+            Job jb[3];
+            for (int il = 0; il < m->L; il++) jb[il] = (Job){ &m->layer[il].wkv, 0, X, NULL, NULL, Y[il], NULL };
+            ds_run_jobs(jb, m->L, n, &me);
+            const size_t bo[3] = { OFF(kvr), OFF(ckv), OFF(cgt) };
+            const int *lo_[3] = { dlo, dlo, dlo }, *hi_[3] = { dhi, dhi, dhi }, ns_[3] = { n, n, n };
+            const int st_[3] = { (int)s->ts.kvr, (int)s->ts.ckv, (int)s->ts.cgt };
+            GATHERV(DSP_QKV, GA_PROJ, m->L, bo, lo_, hi_, ns_, st_);
+        }
+        for (int x = 0; x < n * m->L; x++)
+            if (own(x, n * m->L, &me)) {
+                const int t = x / m->L, il = x % m->L, p = pos0 + t;
+                const float *src = il == 0 ? bt[t].kvr : il == 1 ? bt[t].ckv : bt[t].cgt;
+                float *kr = s->gb[g].win[il] + (size_t)(p % s->cap) * D;
+                rmsnorm(kr, src, P(m->layer[il].kv_norm), D, m->eps);
+                rope_tail(kr, D, NR2, p, m->freqs[0], 1.0f);
+            }
+        SYNC(DSP_QKV);
+#undef P
+    }
     return 0;
 }
 

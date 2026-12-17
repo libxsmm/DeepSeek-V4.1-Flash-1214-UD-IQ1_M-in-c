@@ -70,6 +70,11 @@ typedef struct {
     int h0[DS_MAXG], h1[DS_MAXG];          /* q heads per group */
     ptrdiff_t sp_off[DS_MAXG];             /* small fp32 tensors: group g's node-local copy */
     size_t bytes;                          /* resident weight bytes */
+    /* DSpark draft (arch dflash): the stages are layers (ratio 0, no engram); embd / out are the
+     * target's. fc + enc_norm project the target features, mk1 / mk2 the Markov head. */
+    int is_draft, block, noise;
+    DsMat fc, mk1, mk2;
+    float *enc_norm, *conf;
     DsGguf g;
 } DsModel;
 
@@ -79,6 +84,8 @@ typedef struct {
 void *ds_alloc_node(size_t n, int node);   /* 2 MB aligned, huge pages, NOT zeroed; node < 0: anywhere */
 
 int  ds_model_load(DsModel *m, const char *path);
+/* the DSpark draft GGUF (arch dflash) against target t: shares t's embedding and lm_head */
+int  ds_draft_load(DsModel *d, const DsModel *t, const char *path);
 void ds_model_free(DsModel *m);
 
 typedef struct DsState DsState;
@@ -99,6 +106,11 @@ void     ds_state_set_pos(DsState *s, int pos);
  * gets token t's logits unless lrow or lrow[t] is NULL. taps (or NULL): [T][ntarget][E], the
  * DSpark target features (mean over the hc copies of the target layers' inputs). 0 = ok. */
 int ds_forward_n(const DsModel *m, DsState *s, const int *tok, int T, float *const *lrow, float *taps);
+/* DSpark draft (d = ds_draft_load model, s its state): T block tokens at positions pos.. against
+ * the injected window (positions < pos); logits of token t into lrow[t]; nothing is committed */
+int ds_forward_block(const DsModel *d, DsState *s, int pos, const int *tok, int T, float *const *lrow);
+/* DSpark context: target features taps [n][ntarget][E] of committed positions pos0 .. pos0 + n - 1 */
+int ds_draft_inject(const DsModel *d, DsState *s, const float *taps, int n, int pos0);
 /* one token; returns the logits [nv] (or NULL on error) */
 const float *ds_forward(const DsModel *m, DsState *s, int token);
 /* out[r] = argmax of rows[r][0..n) for r < T (the first maximum), over all threads */
