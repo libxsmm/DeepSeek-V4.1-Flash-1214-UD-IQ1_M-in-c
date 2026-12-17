@@ -30,7 +30,8 @@ static int type_of(const char *s)
     static const struct { const char *n; int t; } tt[] = {
         { "f32", DS_F32 }, { "bf16", DS_BF16 }, { "q8_0", DS_Q8_0 }, { "q6_k", DS_Q6_K },
         { "iq2_xs", DS_IQ2_XS }, { "iq3_xxs", DS_IQ3_XXS }, { "iq4_xs", DS_IQ4_XS },
-        { "iq2_xxs", DS_IQ2_XXS }, { "iq2_s", DS_IQ2_S }, { "iq3_s", DS_IQ3_S }, { "mxfp4", DS_MXFP4 } };
+        { "iq2_xxs", DS_IQ2_XXS }, { "iq2_s", DS_IQ2_S }, { "iq3_s", DS_IQ3_S }, { "mxfp4", DS_MXFP4 },
+        { "iq1_s", DS_IQ1_S }, { "q5_k", DS_Q5_K } };
     for (size_t i = 0; i < sizeof tt / sizeof *tt; i++) if (!strcmp(s, tt[i].n)) return tt[i].t;
     return -1;
 }
@@ -50,6 +51,8 @@ static void fill(int t, unsigned char *p, size_t bytes, unsigned seed)
     case DS_IQ2_XXS: bb = 66; break;
     case DS_IQ2_S: bb = 82; break;
     case DS_IQ3_S: bb = 110; break;
+    case DS_IQ1_S: bb = 50; break;
+    case DS_Q5_K: bb = 176; break;
     case DS_MXFP4: bb = 17; off = -1; break;
     case DS_F32: for (size_t i = 0; i + 4 <= bytes; i += 4) { const float f = 0.01f; memcpy(p + i, &f, 4); } return;
     case DS_BF16: for (size_t i = 0; i + 2 <= bytes; i += 2) { const uint16_t h = 0x3C23; memcpy(p + i, &h, 2); } return;
