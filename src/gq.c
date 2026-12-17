@@ -1060,6 +1060,10 @@ void ds_quant_x(int8_t *xq, float *dx, const float *x, int n)
 }
 
 #if defined(DS_VNNI)
+/* the int8 kernels' weight prefetches stop at the last line of the call's rows (ds_rows_q8_P):
+ * no stream past the range (scattered expert rows: whole prefetch distances of wasted bytes) */
+static __thread const char *ds_pf_lim;
+static inline const char *pfc(const char *p) { return (uintptr_t)p < (uintptr_t)ds_pf_lim ? p : ds_pf_lim; }
 #define DEF_ROWS_Q8_P(name, rowfn, RT, ty)                                                     \
 static void name(float *const *Y, const int8_t *const *XQ, const float *const *DX, int T,     \
                  const void *W, int in, int o0, int o1)                                       \
@@ -1127,8 +1131,8 @@ AI void iq2xs_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *co
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += DS_QK, b++) {
-        _mm_prefetch((const char *)b + DS_PF_IQ, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF_IQ + 64, _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ + 64), _MM_HINT_T0);
         /* lane c: 2*s+1 of 16-weight chunk c */
         const __m128i s = _mm_loadl_epi64((const __m128i *)b->sc);
         const __m128i nib = _mm_unpacklo_epi8(_mm_and_si128(s, m4), _mm_and_si128(_mm_srli_epi16(s, 4), m4));
@@ -1161,8 +1165,8 @@ AI void iq3xxs_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *c
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += DS_QK, b++) {
-        _mm_prefetch((const char *)b + DS_PF_IQ, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF_IQ + 64, _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ + 64), _MM_HINT_T0);
         const uint8_t *sas = b->qs + DS_QK / 4;
         __m512i iacc[GMAX];
         for (int g = 0; g < G; g++) iacc[g] = _mm512_setzero_si512();
@@ -1215,9 +1219,9 @@ AI void iq4xs_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *co
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += DS_QK, b++) {
-        _mm_prefetch((const char *)b + DS_PF_IQ, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF_IQ + 64, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF_IQ + 128, _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ + 64), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ + 128), _MM_HINT_T0);
         __m512i iacc[GMAX];
         for (int g = 0; g < G; g++) iacc[g] = _mm512_setzero_si512();
         for (int j = 0; j < 4; j++) {
@@ -1259,10 +1263,10 @@ AI void q6k_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *cons
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += DS_QK, b++) {
-        _mm_prefetch((const char *)b + DS_PF, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF + 64, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF + 128, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF + 192, _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF + 64), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF + 128), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF + 192), _MM_HINT_T0);
         /* the 16 int8 scales as int32, high halves cleared for vpdpwssd */
         const __m512i sc = _mm512_and_si512(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)b->scales)), lo16);
         __m512i iacc[GMAX];
@@ -1325,8 +1329,8 @@ AI void q80_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *cons
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += 64, b += 2) {
-        _mm_prefetch((const char *)b + DS_PF, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF + 64, _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF + 64), _MM_HINT_T0);
         const __m512i w = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)b[0].qs)),
                                              _mm256_loadu_si256((const __m256i *)b[1].qs), 1);
         const __mmask64 neg = _mm512_movepi8_mask(w);
@@ -1364,8 +1368,8 @@ AI void iq2xxs_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *c
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += DS_QK, b++) {
-        _mm_prefetch((const char *)b + DS_PF_IQ, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF_IQ + 64, _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ + 64), _MM_HINT_T0);
         __m512i iacc[GMAX];
         for (int g = 0; g < G; g++) iacc[g] = _mm512_setzero_si512();
 #if defined(DS_XXS_V)
@@ -1414,8 +1418,8 @@ AI void iq2s_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *con
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += DS_QK, b++) {
-        _mm_prefetch((const char *)b + DS_PF_IQ, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF_IQ + 64, _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ + 64), _MM_HINT_T0);
         const __m128i s = _mm_loadl_epi64((const __m128i *)b->scales);
         const __m128i nib = _mm_unpacklo_epi8(_mm_and_si128(s, m4), _mm_and_si128(_mm_srli_epi16(s, 4), m4));
         const __m512i sc = _mm512_cvtepu8_epi32(_mm_add_epi8(_mm_add_epi8(nib, nib), _mm_set1_epi8(1)));
@@ -1445,8 +1449,8 @@ AI void iq3s_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *con
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += DS_QK, b++) {
-        _mm_prefetch((const char *)b + DS_PF_IQ, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF_IQ + 64, _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ + 64), _MM_HINT_T0);
         __m512i iacc[GMAX];
         for (int g = 0; g < G; g++) iacc[g] = _mm512_setzero_si512();
         for (int j = 0; j < 4; j++) {
@@ -1476,7 +1480,7 @@ AI void mxfp4_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *co
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += 64, b += 2) {
-        _mm_prefetch((const char *)b + DS_PF_IQ, _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ), _MM_HINT_T0);
         const __m256i q = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)b[0].qs)),
                                                   _mm_loadu_si128((const __m128i *)b[1].qs), 1);
         const __m512i lh = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_and_si256(q, m4)),
@@ -1564,7 +1568,7 @@ AI void iq1s_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *con
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += DS_QK, b++) {
-        _mm_prefetch((const char *)b + DS_PF_IQ, _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ), _MM_HINT_T0);
         /* grid indices of the 32 groups as dwords (groups 0-15, 16-31), scales, shift coefficients */
         const __m512i q32 = _mm512_castsi256_si512(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)b->qh)));
         __m512i I[2];
@@ -1656,7 +1660,7 @@ AI void iq1sr_row_q8_g(float *const *Y, const int8_t *const *XP, const float *co
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += DS_QK, b++) {
-        _mm_prefetch((const char *)b + DS_PF_IQ, _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ), _MM_HINT_T0);
         const __m512i q32 = _mm512_castsi256_si512(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)b->qh)));
         const __m512i qd = _mm512_permutexvar_epi32(dup, q32);
         const __m512i I0 = _mm512_ternarylogic_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)b->qs)),
@@ -1764,8 +1768,8 @@ AI void iq2xxsr_row_q8_g(float *const *Y, const int8_t *const *XP, const float *
     uint64_t sg[4] __attribute__((aligned(32)));
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += DS_QK, b++) {
-        _mm_prefetch((const char *)b + DS_PF_IQ, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF_IQ + 64, _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF_IQ + 64), _MM_HINT_T0);
         const uint8_t *q = (const uint8_t *)b->qs;
         const __m256i qs = _mm256_loadu_si256((const __m256i *)(q + 32));
         const __m512i f = _mm512_zextsi256_si512(_mm256_multishift_epi64_epi8(ctl, qs));
@@ -1816,9 +1820,9 @@ AI void q5k_row_q8_g(float *const *Y, const int8_t *const *XQ, const float *cons
     __m512 facc[GMAX];
     for (int g = 0; g < G; g++) facc[g] = _mm512_setzero_ps();
     for (int i = 0; i < in; i += DS_QK, b++) {
-        _mm_prefetch((const char *)b + DS_PF, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF + 64, _MM_HINT_T0);
-        _mm_prefetch((const char *)b + DS_PF + 128, _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF + 64), _MM_HINT_T0);
+        _mm_prefetch(pfc((const char *)b + DS_PF + 128), _MM_HINT_T0);
         uint8_t sc[8], mn[8];
         for (int k = 0; k < 8; k++) scale_min_k4(k, b->scales, &sc[k], &mn[k]);
         const __m256i qh = _mm256_loadu_si256((const __m256i *)b->qh);
@@ -1861,6 +1865,7 @@ void ds_rows_q8_P(int t, float *const *Y, const int8_t *const *XQ, const float *
                   const void *W, int in, int o0, int o1)
 {
 #if defined(DS_VNNI)
+    ds_pf_lim = (const char *)W + (size_t)o1 * ds_row_bytes(t, in) - 64;
     if (t == DS_IQ2_XS) { iq2xs_rows_q8_P(Y, XQ, DX, T, W, in, o0, o1); return; }
     if (t == DS_IQ3_XXS) { iq3xxs_rows_q8_P(Y, XQ, DX, T, W, in, o0, o1); return; }
     if (t == DS_IQ4_XS) { iq4xs_rows_q8_P(Y, XQ, DX, T, W, in, o0, o1); return; }

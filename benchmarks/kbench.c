@@ -72,6 +72,7 @@ int main(int argc, char **argv)
 {
     if (argc < 2) { fprintf(stderr, "usage: kbench roof [GB] | kbench TYPE IN [GB] [q8] | kbench l2 TYPE IN [q8]\n"); return 2; }
     const int nth = omp_get_max_threads(), passes = 20;
+    ds_gq_init();
     double gbs[64];
     if (!strcmp(argv[1], "roof")) {
         const double gb = argc > 2 ? atof(argv[2]) : 8;
