@@ -156,7 +156,7 @@ DsState *ds_state_new_slack(const DsModel *m, int ctx, int swa_slack)
 #define ALLOCF(f) b->f = (float *)bump(&a, sizeof(float) * ts->f * DS_MAXT);
 #define ALLOCQ(f) b->f = (int8_t *)bump(&a, ts->f * DS_MAXT);
         TOKF(ALLOCF) TOKQ(ALLOCQ)
-        s->sy[g] = (DsFlag *)bump(&a, sizeof(DsFlag) * (NGATH + 1));
+        s->sy[g] = (DsFlag *)bump(&a, sizeof(DsFlag) * (NGATH + 3));
         b->sel = (int *)bump(&a, sizeof(int) * (size_t)DS_MAXT * m->topk);
         b->nsel = (int *)bump(&a, sizeof(int) * DS_MAXT);
         b->apart = (float *)bump(&a, sizeof(float) * napart);
@@ -391,7 +391,22 @@ static void engram_ids(const DsModel *m, const int *toks, int p, int e, uint32_t
 
 /* int8 activations: q8_tr for the trunk (attention, shared expert, engram, lm_head), q8_ex for the
  * routed experts; q8_mode when either needs the quantized FFN / attention input */
-static int q8_mode = -1, q8_tr, q8_ex, nfold, qpriv, iq_cost, mixdef, ak = AK;
+static int q8_mode = -1, q8_tr, q8_ex, nfold, qpriv, iq_cost, mixdef, ak = AK, item_cut, dyn_up;
+
+/* time per weight byte of a type's int8 GEMV relative to Q8_0 = 100 (GNR, one SNC domain streaming:
+ * benchmarks/roofs.sh) */
+static int tcost(int t)
+{
+    switch (t) {
+    case DS_Q8_0: case DS_Q6_K: case DS_F32: case DS_BF16: return 100;
+    case DS_Q5_K: return 106;
+    case DS_IQ1_S: return 153;
+    case DS_IQ2_XXS: return 139;
+    case DS_IQ2_XS: return 119;
+    case DS_IQ2_S: return 124;
+    default: return 130;
+    }
+}
 #define DS_QLMAX 2048
 enum { TQ_PROJ = 2, TQ_QB = 4, TQ_WOA = 8, TQ_WOB = 16, TQ_SH = 32, TQ_HEAD = 64, TQ_ENG = 128, TQ_ALL = 254 };
 
@@ -566,14 +581,19 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
         nfold = !(getenv("DS_NORM_FOLD") && atoi(getenv("DS_NORM_FOLD")) == 0);
         /* DS_QR_PRIV=0: q_a normed once per token, a barrier before q_b */
         qpriv = m->QL <= DS_QLMAX && !(getenv("DS_QR_PRIV") && atoi(getenv("DS_QR_PRIV")) == 0);
-        /* DS_IQ_COST: time per byte of the routed IQ rows vs the shared expert's, in percent */
+        /* DS_IQ_COST: extra time per byte of the scattered routed rows over the shared expert's
+         * contiguous ones, in percent, on top of the per-type tcost */
         ds_push = !(getenv("DS_PUSH") && atoi(getenv("DS_PUSH")) == 0);
         /* DS_MIXDEF=0: hyper-connection mix partials by the chunk owners of each group (every group
          * reads all of fn) instead of spread over all threads during the next GEMV phase */
         mixdef = ds_push && !(getenv("DS_MIXDEF") && atoi(getenv("DS_MIXDEF")) == 0);
         if (getenv("DS_AK")) ak = atoi(getenv("DS_AK"));
         ak = ak < AKMIN ? AKMIN : ak > AK ? AK : ak;
-        iq_cost = getenv("DS_IQ_COST") ? atoi(getenv("DS_IQ_COST")) : 180;   /* GNR sweep 100..350 */
+        iq_cost = getenv("DS_IQ_COST") ? atoi(getenv("DS_IQ_COST")) : 150;   /* GNR sweep 100..175 */
+        /* DS_ITEM_CUT=0: gate/up items whole, owned by the thread their cost starts in */
+        item_cut = !(getenv("DS_ITEM_CUT") && atoi(getenv("DS_ITEM_CUT")) == 0);
+        /* DS_DYN_UP=1: gate/up items claimed dynamically within the group (same results) */
+        dyn_up = getenv("DS_DYN_UP") && atoi(getenv("DS_DYN_UP")) > 0;
     }
     for (int t = 0; t < T; t++) s->toks[pos + t] = tok[t];
     int tapi[DS_MAXL];
@@ -603,7 +623,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             for (int g = 0; g < G; g++) { klo[g] = l->ekv.lo[g]; khi[g] = l->ekv.hi[g]; }
     }
     const uint64_t seq0 = ++s->step * 4096;
-    for (int g = 0; g < G; g++) s->sy[g][NGATH].v = 0;
+    for (int g = 0; g < G; g++) s->sy[g][NGATH].v = s->sy[g][NGATH + 1].v = s->sy[g][NGATH + 2].v = 0;
     ptrdiff_t rp_qa[DS_MAXG], rp_kvr[DS_MAXG], rp_ckv[DS_MAXG], rp_cgt[DS_MAXG], rp_iw[DS_MAXG], rp_iq[DS_MAXG], rp_o[DS_MAXG];
     ptrdiff_t rp_oq[DS_MAXG], rp_doq[DS_MAXG], rp_oa[DS_MAXG], rp_ao[DS_MAXG], rp_rl[DS_MAXG], rp_act[DS_MAXG], rp_y[DS_MAXG], rp_ekv[DS_MAXG];
     reps(rp_qa, s, OFF(qa)); reps(rp_kvr, s, OFF(kvr)); reps(rp_ckv, s, OFF(ckv)); reps(rp_cgt, s, OFF(cgt)); reps(rp_iw, s, OFF(iw));
@@ -1145,15 +1165,33 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             for (int t = 0; t < T; t++) { ut[nue][t] = t; uk[nue][t] = K; }
             if (mixdef) mix_items(m, P(l->hc_ffn_fn), bt, T, nfc, tid, rp_mixp, rp_ssp, g);
             {
-                /* items owned by weight bytes (the shared expert's Q8_0/Q6_K rows weigh ~4x the
-                 * routed IQ rows): thread r takes the items starting in its share of the bytes */
+                /* items owned by weight cost: bytes times the type's time per byte (tcost), the routed
+                 * rows' scattered reads weighted iq_cost % more: thread r takes the items starting
+                 * in its share */
                 const int nf = fhi[g] - flo[g], nfb = (nf + PB - 1) / PB, nit = (nue + 1) * nfb;
-                const size_t cs = l->sh_gu.rb * 100, cr = l->gate_up.rb * (size_t)iq_cost, tot = (size_t)nf * (cs + (size_t)nue * cr);
+                const size_t cs = l->sh_gu.rb * (size_t)tcost(l->sh_gu.type),
+                             cr = l->gate_up.rb * (size_t)tcost(l->gate_up.type) * (size_t)iq_cost / 100,
+                             tot = (size_t)nf * (cs + (size_t)nue * cr);
                 const size_t blo = tot * (size_t)me.r / (size_t)me.n, bhi = tot * (size_t)(me.r + 1) / (size_t)me.n;
-                for (int x = 0; x < nit; x++) {
-                    const int u = (x / nfb + nue) % (nue + 1), f0 = (x % nfb) * PB, f1 = f0 + PB < nf ? f0 + PB : nf;
+                /* dyn_up: items claimed from the group's counter (this layer's parity; rank 0 clears
+                 * the other one, last used a layer ago and next used after this layer's barriers) */
+                uint64_t *ctr = &s->sy[g][NGATH + 1 + (il & 1)].v;
+                if (dyn_up && me.r == 0) __atomic_store_n(&s->sy[g][NGATH + 1 + ((il + 1) & 1)].v, 0, __ATOMIC_RELAXED);
+                for (int x = dyn_up ? (int)__atomic_fetch_add(ctr, 1, __ATOMIC_RELAXED) : 0; x < nit;
+                     x = dyn_up ? (int)__atomic_fetch_add(ctr, 1, __ATOMIC_RELAXED) : x + 1) {
+                    const int u = (x / nfb + nue) % (nue + 1);
+                    int f0 = (x % nfb) * PB, f1 = f0 + PB < nf ? f0 + PB : nf;
                     const size_t at = x < nfb ? (size_t)f0 * cs : (size_t)nf * cs + ((size_t)(x / nfb - 1) * nf + f0) * cr;
-                    if (at < blo || at >= bhi) continue;
+                    if (dyn_up) {
+                    } else if (item_cut) {
+                        /* the pairs whose cost starts in this thread's share (items cut at its bounds) */
+                        const size_t c = x < nfb ? cs : cr, end = at + (size_t)(f1 - f0) * c;
+                        if (end <= blo || at >= bhi) continue;
+                        const int k0 = at >= blo ? 0 : (int)((blo - at + c - 1) / c), k1 = end <= bhi ? f1 - f0 : (int)((bhi - at + c - 1) / c);
+                        f1 = f0 + k1;
+                        f0 += k0;
+                        if (f0 >= f1) continue;
+                    } else if (at < blo || at >= bhi) continue;
                     {
                         const float *X[DS_MAXT], *XD[DS_MAXT];
                         const int8_t *XQ[DS_MAXT];
