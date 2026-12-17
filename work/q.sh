@@ -9,7 +9,7 @@ S=$ROOT/work/snap-dev
 mkdir -p "$S" "$ROOT/work/runs/dev"
 rsync -a --delete "$ROOT/src" "$ROOT/third_party" "$ROOT/Makefile" "$S/"
 make -C "$S" -j64 BUILD=build BIN=bin bin/ds41 2>&1 | grep -E " error|warning: [^‘]" || true
-IDS=$(paste -sd, "$ROOT/work/runs/long/unsloth.ids")
+IDS=${IDS:-$(paste -sd, "$ROOT/work/runs/long/unsloth.ids")}
 IFS=';' read -ra CF <<< "$1"
 for c in "${CF[@]}"; do
     read -ra a <<< "$c"

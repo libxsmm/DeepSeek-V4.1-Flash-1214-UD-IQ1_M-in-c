@@ -17,6 +17,9 @@ typedef struct { int g, r, n; } Me;   /* group, rank in it, its size */
 
 /* DS_SYNC_OFF=1: timing experiment only (wrong results): no group barriers, no gathers */
 extern int ds_sync_off;
+/* DS_PUSH (default 1): producers write their rows into every group's replica and a gather only
+ * waits for the groups' flags; 0: each group pulls the others' slices */
+extern int ds_push;
 static inline void gsync(const Me *me) { if (!ds_sync_off) ds_group_barrier(me->g, me->r, me->n); }
 static inline int own(int c, int nch, const Me *me) { return (int)((long)c * me->n / nch) == me->r; }
 static inline Me ds_me(void)
@@ -44,8 +47,17 @@ typedef struct {
     const DsMat *w; int e;
     const float *const *X; const int8_t *const *XQ; const float *const *XD;   /* XQ NULL: fp32 X */
     float *const *Y; const float *sc;
+    const ptrdiff_t *rep;        /* NULL, or the output field's replica offsets: rows pushed to all groups */
 } Job;
 void ds_run_jobs(const Job *j, int n, int T, const Me *me);
+
+/* n bytes at p (in group g's replica of a field) to the same place in every other group's */
+static inline void push_rows(const ptrdiff_t *rep, int g, const void *p, size_t n)
+{
+    if (!rep || !ds_push || !n) return;
+    for (int h = 0; h < ds_g.ng; h++)
+        if (h != g) __builtin_memcpy((char *)p + (rep[h] - rep[g]), p, n);
+}
 
 /* A gather of several buffers under one flag, without a barrier before: every thread of the
  * group calls it once its own writes are done; the arrival that brings sy[g][ka] to target

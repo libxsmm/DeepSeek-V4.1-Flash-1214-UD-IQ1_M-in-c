@@ -1,0 +1,1 @@
+<｜begin▁of▁sentence｜><｜User｜>Write a C function that parses a CSV line into fields, handling quoted fields with embedded commas and escaped double quotes. Include a small main() that tests it.<｜Assistant｜></think>

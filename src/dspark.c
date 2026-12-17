@@ -82,7 +82,7 @@ int ds_draft_propose(DsDraft *d, int anchor, int pos0, int nd, int *out)
             ds_dequant(m->mk1.type, m->mk1.gp[0] + (size_t)pt * m->mk1.rb, e, MR);
             const float *X[1] = { e };
             float *Y[1] = { d->bias };
-            Job jb[1] = { { &m->mk2, 0, X, NULL, NULL, Y, NULL } };
+            Job jb[1] = { { &m->mk2, 0, X, NULL, NULL, Y, NULL, NULL } };
             ds_run_jobs(jb, 1, 1, &me);
             ds_team_barrier();
             const long i0 = (long)nv * tid / nt, i1 = (long)nv * (tid + 1) / nt;
