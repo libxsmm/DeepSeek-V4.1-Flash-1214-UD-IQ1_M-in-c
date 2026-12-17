@@ -32,7 +32,7 @@ static inline int ds_mat_rows(const DsMat *w, int g) { return (w->hi[g] - w->lo[
 
 /* thread groups: DS_GROUPS=0 (default) one per NUMA node of the bound threads, 1 = flat */
 typedef struct {
-    int ng, node[DS_MAXG], nth[DS_MAXG], cum[DS_MAXG + 1];
+    int ng, node[DS_MAXG], nth[DS_MAXG], cum[DS_MAXG + 1], wt[DS_MAXG];
     int grp[1024], rank[1024];       /* by OpenMP thread id */
 } DsGroups;
 extern DsGroups ds_g;

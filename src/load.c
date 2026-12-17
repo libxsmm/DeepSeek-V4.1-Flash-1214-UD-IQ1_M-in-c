@@ -45,7 +45,22 @@ void ds_groups_init(void)
         ds_g.grp[t] = g;
         ds_g.rank[t] = ds_g.nth[g]++;
     }
-    for (int g = 0; g < ds_g.ng; g++) ds_g.cum[g + 1] = ds_g.cum[g] + ds_g.nth[g];
+    /* DS_GROUP_W=w0,w1,...: percent weights of the groups' slices (a group's share is its thread
+     * count times its weight; on GNR the first SNC domain of each socket streams slower) */
+    int gw[DS_MAXG];
+    for (int g = 0; g < DS_MAXG; g++) gw[g] = 100;
+    if (getenv("DS_GROUP_W")) {
+        const char *p = getenv("DS_GROUP_W");
+        for (int g = 0; g < DS_MAXG && *p; g++) {
+            char *e;
+            const long v = strtol(p, &e, 10);
+            if (e == p) break;
+            gw[g] = v < 10 ? 10 : v > 1000 ? 1000 : (int)v;
+            p = *e ? e + 1 : e;
+        }
+    }
+    for (int g = 0; g < ds_g.ng; g++) ds_g.wt[g] = ds_g.nth[g] * gw[g];
+    for (int g = 0; g < ds_g.ng; g++) ds_g.cum[g + 1] = ds_g.cum[g] + ds_g.wt[g];
     for (int g = 0; g < ds_g.ng; g++)
         if (ds_g.node[g] >= 0) {
             void *p = ds_alloc_node(ds_group_barrier_bytes(), ds_g.node[g]);
@@ -511,12 +526,12 @@ int ds_model_load(DsModel *m, const char *path)
     /* heads by thread count (largest remainder): GNR SNC nodes have 42 or 43 cores */
     {
         int nh[DS_MAXG], left = H;
-        for (int gg = 0; gg < G; gg++) { nh[gg] = (int)((long)H * ds_g.nth[gg] / ds_g.cum[G]); left -= nh[gg]; }
+        for (int gg = 0; gg < G; gg++) { nh[gg] = (int)((long)H * ds_g.wt[gg] / ds_g.cum[G]); left -= nh[gg]; }
         while (left-- > 0) {
             int best = 0;
             long br = -1;
             for (int gg = 0; gg < G; gg++) {
-                const long rem = (long)H * ds_g.nth[gg] - (long)nh[gg] * ds_g.cum[G];
+                const long rem = (long)H * ds_g.wt[gg] - (long)nh[gg] * ds_g.cum[G];
                 if (rem > br) { br = rem; best = gg; }
             }
             nh[best]++;

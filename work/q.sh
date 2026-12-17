@@ -14,7 +14,7 @@ IFS=';' read -ra CF <<< "$1"
 for c in "${CF[@]}"; do
     read -ra a <<< "$c"
     lab=${a[0]} nt=${a[1]}
-    env OMP_NUM_THREADS=$nt OMP_PROC_BIND=close OMP_PLACES=cores DS_PROF=1 "${a[@]:2}" \
+    env OMP_NUM_THREADS=$nt OMP_PROC_BIND=close OMP_PLACES=${PLACES:-cores} DS_PROF=1 "${a[@]:2}" \
         "$S/bin/ds41" "$MODEL" --ids "$IDS" --gen ${GEN:-64} ${ARGS:-} > "$ROOT/work/runs/dev/$lab.txt" 2>&1
     echo "== $lab ($nt) ${a[*]:2}"
     grep -E "^decode|dspark:|error|failed" "$ROOT/work/runs/dev/$lab.txt"

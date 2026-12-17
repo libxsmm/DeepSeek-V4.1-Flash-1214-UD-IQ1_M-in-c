@@ -51,12 +51,27 @@ typedef struct {
 } Job;
 void ds_run_jobs(const Job *j, int n, int T, const Me *me);
 
-/* n bytes at p (in group g's replica of a field) to the same place in every other group's */
+/* n bytes at p (in group g's replica of a field) to the same place in every other group's, in
+ * the order g+1, g+2, ... (not every writer to replica 0 first). ds_push_nt: whole 64-byte lines
+ * by streaming stores (the reader's node memory, not the writer's cache: no snoop on the read);
+ * the arrival's sfence orders them before the flag */
+extern int ds_push_nt;
 static inline void push_rows(const ptrdiff_t *rep, int g, const void *p, size_t n)
 {
     if (!rep || !ds_push || !n) return;
-    for (int h = 0; h < ds_g.ng; h++)
-        if (h != g) __builtin_memcpy((char *)p + (rep[h] - rep[g]), p, n);
+    const int G = ds_g.ng;
+    for (int i = 1; i < G; i++) {
+        const int h = (g + i) % G;
+        char *d = (char *)p + (rep[h] - rep[g]);
+        const char *s = (const char *)p;
+        size_t k = 0;
+        if (ds_push_nt && n >= 64) {
+            const size_t a = (size_t)((64 - ((uintptr_t)d & 63)) & 63);
+            __builtin_memcpy(d, s, a);
+            for (k = a; k + 64 <= n; k += 64) _mm512_stream_si512((__m512i *)(d + k), _mm512_loadu_si512(s + k));
+        }
+        if (k < n) __builtin_memcpy(d + k, s + k, n - k);
+    }
 }
 
 /* A gather of several buffers under one flag, without a barrier before: every thread of the

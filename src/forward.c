@@ -210,7 +210,7 @@ float ds_dotf(const float *a, const float *b, int n)
 
 static inline float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-int ds_sync_off, ds_push;
+int ds_sync_off, ds_push, ds_push_nt;
 
 /* adjacent pairs of the last 2 * nr2 values of x rotated by pos * f (sign -1: inverse) */
 static void rope_tail(float *x, int n, int nr2, int pos, const float *f, float sign)
@@ -414,7 +414,15 @@ enum { TQ_PROJ = 2, TQ_QB = 4, TQ_WOA = 8, TQ_WOB = 16, TQ_SH = 32, TQ_HEAD = 64
 /* INK-style per-phase profiler */
 #define TICK(ph) do { if (ds_prof_on) { const double t_ = ds_now(); ds_prof_work[tid][ph] += t_ - tp_; tp_ = t_; } } while (0)
 #define SYNC(ph) do { if (ds_prof_on) { const double t_ = ds_now(); ds_prof_work[tid][ph] += t_ - tp_; gsync(&me); \
-                      tp_ = ds_now(); ds_prof_wait[tid][ph] += tp_ - t_; } else gsync(&me); } while (0)
+                      tp_ = ds_now(); ds_prof_wait[tid][ph] += tp_ - t_; TREV(ph, 0, t_, tp_); } else gsync(&me); } while (0)
+/* DS_TRACE=step (with DS_PROF): every sync of that forward step, per thread: phase, layer, arrival,
+ * release (seconds from the step start), dumped to DS_TRACE_FILE (ds41_trace.bin) */
+#define TRMAX 4096
+typedef struct { double ta, tr; short ph, il, kind, pad; } TrEv;
+static TrEv tr_ev[DS_PROF_MAXT][TRMAX];
+static int tr_n[DS_PROF_MAXT], ds_trace_step = -2;
+#define TREV(ph, kind_, a_, r_) do { if (trc && tr_n[tid] >= 0 && tr_n[tid] < TRMAX) \
+        tr_ev[tid][tr_n[tid]++] = (TrEv){ (a_) - tr0, (r_) - tr0, (short)(ph), (short)trl, (short)(kind_), 0 }; } while (0)
 #define OFF(field) offsetof(GBuf, field)
 /* arm the wait-time prefetch with this thread's rows of jobs pj[0..n) */
 #define PFJ(pj, n) do { ds_pf_reset(); if (ds_pfw) ds_run_jobs(pj, n, 0, &me); } while (0)
@@ -423,7 +431,7 @@ enum { TQ_PROJ = 2, TQ_QB = 4, TQ_WOA = 8, TQ_WOB = 16, TQ_SH = 32, TQ_HEAD = 64
                       const double t_ = ds_prof_on ? ds_now() : 0; narr++; \
                       if (ds_push) arrive_wait(s, k, seq++, (uint64_t)narr * me.n, &me); \
                       else gather_a(s, k, nb_, bo, l, h, nsg_, st, seq++, (uint64_t)narr * me.n, &me); \
-                      if (ds_prof_on) { tp_ = ds_now(); ds_prof_wait[tid][ph] += tp_ - t_; } } while (0)
+                      if (ds_prof_on) { tp_ = ds_now(); ds_prof_wait[tid][ph] += tp_ - t_; TREV(ph, 1, t_, tp_); } } while (0)
 
 /* push mode: the producers already wrote every group's replica; arrive, the last arrival of the
  * group publishes its flag, then wait for all groups' flags (own: the group's writes are done) */
@@ -432,6 +440,7 @@ static void arrive_wait(DsState *s, int k, uint64_t seq, uint64_t target, const 
     const int G = ds_g.ng, g = me->g;
     if (ds_sync_off) return;
     if (G == 1) { gsync(me); return; }
+    if (ds_push_nt) _mm_sfence();
     if (arrive_bar) {
         /* DS_ARRIVE_BAR: the group barrier is the arrival (no contended counter), rank 0 publishes */
         gsync(me);
@@ -617,6 +626,9 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
         /* DS_PFW: KB of the next weight phase each thread prefetches into L2 while it waits (0 off) */
         ds_pfw = (size_t)(getenv("DS_PFW") ? atoi(getenv("DS_PFW")) : 512) << 10;
         arrive_bar = !(getenv("DS_ARRIVE_BAR") && atoi(getenv("DS_ARRIVE_BAR")) == 0);
+        ds_trace_step = getenv("DS_TRACE") ? atoi(getenv("DS_TRACE")) : -2;
+        /* DS_PUSH_NT=1: pushed rows to the other groups' replicas by streaming stores */
+        ds_push_nt = getenv("DS_PUSH_NT") && atoi(getenv("DS_PUSH_NT")) > 0;
     }
     for (int t = 0; t < T; t++) s->toks[pos + t] = tok[t];
     int tapi[DS_MAXL];
@@ -647,6 +659,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
     }
     const uint64_t seq0 = ++s->step * 4096;
     for (int g = 0; g < G; g++) s->sy[g][NGATH].v = s->sy[g][NGATH + 1].v = s->sy[g][NGATH + 2].v = 0;
+    const double tr0 = ds_now();
     ptrdiff_t rp_qa[DS_MAXG], rp_kvr[DS_MAXG], rp_ckv[DS_MAXG], rp_cgt[DS_MAXG], rp_iw[DS_MAXG], rp_iq[DS_MAXG], rp_o[DS_MAXG];
     ptrdiff_t rp_oq[DS_MAXG], rp_doq[DS_MAXG], rp_oa[DS_MAXG], rp_ao[DS_MAXG], rp_rl[DS_MAXG], rp_act[DS_MAXG], rp_y[DS_MAXG], rp_ekv[DS_MAXG];
     reps(rp_qa, s, OFF(qa)); reps(rp_kvr, s, OFF(kvr)); reps(rp_ckv, s, OFF(ckv)); reps(rp_cgt, s, OFF(cgt)); reps(rp_iw, s, OFF(iw));
@@ -667,6 +680,10 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
         for (int t = 0; t < T; t++) bt[t] = tview(s, g, t);
         const GBuf *b = &bt[0];              /* the token-independent buffers */
         double tp_ = ds_prof_on ? ds_now() : 0;
+        const int trc = ds_prof_on && s->step == (uint64_t)ds_trace_step;
+        int trl = -1;
+        if (ds_prof_on && ds_trace_step >= 0 && !tr_n[tid]) { memset(tr_ev[tid], 0, sizeof tr_ev[tid]); tr_n[tid] = -1; }
+        if (trc) tr_n[tid] = 0;
         uint64_t seq = seq0;
         const int nhg = m->h1[g] - m->h0[g];
         float pre_prev[DS_MAXT][DS_HC], pre_a[DS_MAXT][DS_HC], post_a[DS_MAXT][DS_HC], comb_a[DS_MAXT][DS_HC * DS_HC];
@@ -693,6 +710,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             const DsLayer *l = &m->layer[il];
             const int r = l->ratio;
             const float *fr = m->freqs[r];
+            trl = il;
             /* ---- engram: hashed rows, their kv projection, gated into every copy */
             if (l->engram >= 0) {
                 const int pd = m->pd, nrow = m->ecols;
@@ -1414,6 +1432,21 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
 #undef P
 #undef XQS
     }
+    if (ds_prof_on && s->step == (uint64_t)ds_trace_step) {
+        const char *fn = getenv("DS_TRACE_FILE") ? getenv("DS_TRACE_FILE") : "ds41_trace.bin";
+        FILE *f = fopen(fn, "wb");
+        if (f) {
+            const int nt = omp_get_max_threads();
+            fwrite(&nt, sizeof nt, 1, f);
+            for (int t = 0; t < nt; t++) {
+                const int hd[4] = { t, ds_g.grp[t], ds_g.rank[t], tr_n[t] > 0 ? tr_n[t] : 0 };
+                fwrite(hd, sizeof hd, 1, f);
+                fwrite(tr_ev[t], sizeof(TrEv), (size_t)hd[3], f);
+            }
+            fclose(f);
+            fprintf(stderr, "trace of step %d: %s\n", ds_trace_step, fn);
+        }
+    }
     if (!blk) s->pos = pos + T;
     return 0;
 }
@@ -1455,6 +1488,8 @@ int ds_draft_inject(const DsModel *m, DsState *s, const float *taps, int n, int 
         int narr = 0;
         uint64_t seq = seq0;
         double tp_ = 0;
+        const int trc = 0, trl = -1;
+        const double tr0 = 0;
         GBuf bt[DS_MAXT];
         for (int t = 0; t < n; t++) bt[t] = tview(s, g, t);
 #define P(p) DS_P(m, g, p)
