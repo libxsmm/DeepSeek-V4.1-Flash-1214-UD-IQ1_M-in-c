@@ -42,11 +42,12 @@ double ds_prof_work[DS_PROF_MAXT][DS_PROF_PAD] __attribute__((aligned(64)));
 double ds_prof_wait[DS_PROF_MAXT][DS_PROF_PAD] __attribute__((aligned(64)));
 const char *const ds_prof_name[DSP_N] = {
     "embed", "engram", "attn mix+norm", "q_a/kv proj", "qr/kv/compress", "q_b/index q", "index top-k",
-    "attention", "wo_a/wo_b", "ffn mix+norm", "router+shared", "experts up", "experts down", "lm_head"
+    "attention", "wo_a/wo_b", "ffn mix+norm", "router", "experts+shared up", "experts down", "lm_head"
 };
 
 #define AK 32            /* keys per attention task chunk */
-#define HB 8             /* q heads per attention task */
+#define HB 8             /* q heads per attention task (at most: fewer when tasks < threads) */
+#define PB 8             /* gate/up pairs per item */
 enum { GA_PROJ, GA_IQ, GA_O, GA_OA, GA_AO, GA_RL, GA_ACT, GA_Y, GA_EKV, NGATH };
 
 /* per-token buffers ([DS_MAXT][size] each; a token's view offsets them by t * size) */
@@ -861,16 +862,19 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             /* ---- attention of this group's heads: tasks (token, head block, chunk of AK keys) over
              * [window positions ascending | selected compressed rows ascending]; partial max, exp-sum
              * and weighted sum per head, merged in chunk order with the sink */
-            const int nhb = (nhg + HB - 1) / HB;
-            int nk[DS_MAXT], nw[DS_MAXT], ckn[DS_MAXT], off[DS_MAXT + 1];
-            off[0] = 0;
+            int nk[DS_MAXT], nw[DS_MAXT], ckn[DS_MAXT], off[DS_MAXT + 1], nckt = 0;
             for (int t = 0; t < T; t++) {
                 const int p = pos + t;
                 nw[t] = blk ? (pos < m->swa ? pos : m->swa) : p + 1 < m->swa ? p + 1 : m->swa;
                 nk[t] = nw[t] + (blk ? T : r ? b->nsel[t] : 0);
                 ckn[t] = (nk[t] + AK - 1) / AK;
-                off[t + 1] = off[t] + ckn[t] * nhb;
+                nckt += ckn[t];
             }
+            int hbs = HB;
+            while (hbs > 1 && nckt * ((nhg + hbs - 1) / hbs) < me.n) hbs /= 2;
+            const int nhb = (nhg + hbs - 1) / hbs;
+            off[0] = 0;
+            for (int t = 0; t < T; t++) off[t + 1] = off[t] + ckn[t] * nhb;
             {
                 const float ksc = 1.0f / sqrtf((float)D);
                 const float *cmp = r ? b->comp[src] : NULL;
@@ -879,7 +883,7 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                         int t = 0;
                         while (x >= off[t + 1]) t++;
                         const int rem = x - off[t], hb = rem / ckn[t], ck = rem % ckn[t], p = pos + t;
-                        const int ha = hb * HB, hz = ha + HB < nhg ? ha + HB : nhg;
+                        const int ha = hb * hbs, hz = ha + hbs < nhg ? ha + hbs : nhg;
                         const int k0 = ck * AK, k1 = k0 + AK < nk[t] ? k0 + AK : nk[t];
                         const float *kp[AK];
                         for (int k = k0; k < k1; k++)
@@ -1009,26 +1013,17 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 SYNC(DSP_FMIX);
             }
             for (int t = 0; t < T; t++) memcpy(pre_prev[t], pre_f[t], sizeof pre_f[t]);
-            /* ---- router logits (rows) and the shared expert's SwiGLU (pairs), slot K of act */
+            /* ---- router logits (rows); the shared expert runs with the routed ones */
             const int eq = q8_ex && ds_have_q8(l->gate_up.type), sq = (q8_tr & TQ_SH) && ds_have_q8(l->sh_gu.type);
             {
-                const float *X[DS_MAXT], *XD[DS_MAXT];
-                const int8_t *XQ[DS_MAXT];
-                float *Y[DS_MAXT], *A[DS_MAXT];
-                for (int t = 0; t < T; t++) { X[t] = bt[t].xn; XQ[t] = bt[t].xnq; XD[t] = bt[t].dxn; Y[t] = bt[t].rl; A[t] = bt[t].act + (size_t)K * F; }
-                Job jb[1] = { { &l->router, 0, X, NULL, XD, Y, ivf } };
+                const float *X[DS_MAXT];
+                float *Y[DS_MAXT];
+                for (int t = 0; t < T; t++) { X[t] = bt[t].xn; Y[t] = bt[t].rl; }
+                Job jb[1] = { { &l->router, 0, X, NULL, NULL, Y, ivf } };
                 ds_run_jobs(jb, 1, T, &me);
-                const int nf = fhi[g] - flo[g], nit = (nf + 31) / 32;
-                for (int x = 0; x < nit; x++)
-                    if (own(x, nit, &me)) {
-                        const int f0 = x * 32, f1 = f0 + 32 < nf ? f0 + 32 : nf;
-                        pair_act(&l->sh_gu, 0, g, f0, f1, T, X, sq ? XQ : NULL, XD, A, ivf, l->clamp_s);
-                    }
-                int sflo[DS_MAXG], sfhi[DS_MAXG];
-                for (int h = 0; h < G; h++) { sflo[h] = K * F + flo[h]; sfhi[h] = K * F + fhi[h]; }
-                const size_t bo[2] = { OFF(rl), OFF(act) };
-                const int *lo_[2] = { nlo, sflo }, *hi_[2] = { nhi, sfhi }, ns_[2] = { T, T }, st_[2] = { (int)s->ts.rl, (int)s->ts.act };
-                GATHERV(DSP_ROUTER, GA_RL, 2, bo, lo_, hi_, ns_, st_);
+                const size_t bo[1] = { OFF(rl) };
+                const int *lo_[1] = { nlo }, *hi_[1] = { nhi }, ns_[1] = { T }, st_[1] = { (int)s->ts.rl };
+                GATHERV(DSP_ROUTER, GA_RL, 1, bo, lo_, hi_, ns_, st_);
             }
             /* ---- routing (every thread): sqrt-softplus scores, biased top-K, normalized weights */
             int sel[DS_MAXT][DS_MAX_TOPK];
@@ -1054,8 +1049,9 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                     for (int k = 0; k < K; k++) wt[t][k] = (m->wnorm && K > 1 ? wt[t][k] / sum : wt[t][k]) * m->wscale;
                 }
             }
-            /* ---- routed experts gate+up: items (unique expert, 32 pairs), every token that chose it */
-            int ue[DS_MAXT * DS_MAX_TOPK], nue = 0, ut[DS_MAXT * DS_MAX_TOPK][DS_MAXT], un[DS_MAXT * DS_MAX_TOPK], uk[DS_MAXT * DS_MAX_TOPK][DS_MAXT];
+            /* ---- gate+up: items (unique expert, PB pairs) for every token that chose it, plus the
+             * shared expert (u = nue, every token, slot K) */
+            int ue[DS_MAXT * DS_MAX_TOPK], nue = 0, ut[DS_MAXT * DS_MAX_TOPK + 1][DS_MAXT], un[DS_MAXT * DS_MAX_TOPK + 1], uk[DS_MAXT * DS_MAX_TOPK + 1][DS_MAXT];
             for (int t = 0; t < T; t++)
                 for (int k = 0; k < K; k++) {
                     int u = 0;
@@ -1065,11 +1061,13 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                     uk[u][un[u]] = k;
                     un[u]++;
                 }
+            un[nue] = T;
+            for (int t = 0; t < T; t++) { ut[nue][t] = t; uk[nue][t] = K; }
             {
-                const int nf = fhi[g] - flo[g], nfb = (nf + 31) / 32;
-                for (int x = 0; x < nue * nfb; x++)
-                    if (own(x, nue * nfb, &me)) {
-                        const int u = x / nfb, f0 = (x % nfb) * 32, f1 = f0 + 32 < nf ? f0 + 32 : nf;
+                const int nf = fhi[g] - flo[g], nfb = (nf + PB - 1) / PB;
+                for (int x = 0; x < (nue + 1) * nfb; x++)
+                    if (own(x, (nue + 1) * nfb, &me)) {
+                        const int u = x / nfb, f0 = (x % nfb) * PB, f1 = f0 + PB < nf ? f0 + PB : nf;
                         const float *X[DS_MAXT], *XD[DS_MAXT];
                         const int8_t *XQ[DS_MAXT];
                         float *A[DS_MAXT], scu[DS_MAXT];
@@ -1078,7 +1076,8 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                             X[i] = bt[t].xn; XQ[i] = bt[t].xnq; XD[i] = bt[t].dxn; A[i] = bt[t].act + (size_t)uk[u][i] * F;
                             scu[i] = ivf[t];
                         }
-                        pair_act(&l->gate_up, ue[u], g, f0, f1, un[u], X, eq ? XQ : NULL, XD, A, scu, l->clamp_e);
+                        if (u == nue) pair_act(&l->sh_gu, 0, g, f0, f1, T, X, sq ? XQ : NULL, XD, A, scu, l->clamp_s);
+                        else pair_act(&l->gate_up, ue[u], g, f0, f1, un[u], X, eq ? XQ : NULL, XD, A, scu, l->clamp_e);
                     }
                 const size_t bo[1] = { OFF(act) };
                 const int *lo_[1] = { flo }, *hi_[1] = { fhi }, ns_[1] = { T * (K + 1) }, st_[1] = { F };

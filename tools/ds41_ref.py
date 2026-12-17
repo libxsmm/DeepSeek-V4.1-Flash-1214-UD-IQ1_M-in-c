@@ -17,6 +17,7 @@ Only for small models: every weight is dequantized to float64.
 """
 import argparse
 import math
+import re
 import os
 import sys
 
@@ -27,11 +28,31 @@ import gguf  # noqa: E402
 from gguf.quants import dequantize  # noqa: E402
 
 
+class LazyExperts:
+    """expert e of a [n_exp, rows, cols] tensor dequantized on first use (real-model runs)"""
+
+    def __init__(self, t, shape):
+        self.t, self.shape, self.cache = t, shape, {}
+
+    def __getitem__(self, e):
+        e = int(e)
+        if e not in self.cache:
+            self.cache[e] = dequantize(np.asarray(self.t.data[e]), self.t.tensor_type).reshape(self.shape[1:])
+        return self.cache[e]
+
+
 class Model:
     def __init__(self, path):
         r = gguf.GGUFReader(path)
         self.kv = {f.name: f.contents() for f in r.fields.values() if not f.name.startswith("tokenizer.")}
         self.t = {t.name: t for t in r.tensors}
+        # split GGUF: the other shards' tensors (NAME-0000k-of-0000N.gguf)
+        mt = re.match(r"(.*)-(\d{5})-of-(\d{5})\.gguf$", path)
+        if mt:
+            for k in range(1, int(mt.group(3)) + 1):
+                sp = f"{mt.group(1)}-{k:05d}-of-{mt.group(3)}.gguf"
+                if sp != path:
+                    self.t.update({t.name: t for t in gguf.GGUFReader(sp).tensors})
         self.cache = {}
         g = lambda k, d=None: self.kv.get("deepseek41." + k, d)  # noqa: E731
         self.L, self.E, self.H = g("block_count"), g("embedding_length"), g("attention.head_count")
@@ -72,8 +93,12 @@ class Model:
     def W(self, name):
         if name not in self.cache:
             t = self.t[name]
-            a = dequantize(t.data, t.tensor_type).astype(np.float64)
-            self.cache[name] = a.reshape([int(x) for x in reversed(t.shape)])
+            shape = [int(x) for x in reversed(t.shape)]
+            if len(shape) == 3 and "_exps" in name:
+                self.cache[name] = LazyExperts(t, shape)
+            else:
+                # float32 storage (dequantized values are float32-exact); the math upcasts to float64
+                self.cache[name] = dequantize(t.data, t.tensor_type).reshape(shape)
         return self.cache[name]
 
     def has(self, name):

@@ -54,9 +54,10 @@ static void phase_bytes(const DsModel *m, double *b)
         b[DSP_QB] += mat_bytes(&l->wq_b, 1) + mat_bytes(&l->iwq, 1);
         for (int k = 0; k < m->G; k++) b[DSP_WO] += mat_bytes(&l->wo_a[k], 1);
         b[DSP_WO] += mat_bytes(&l->wo_b, 1);
-        b[DSP_ROUTER] += mat_bytes(&l->router, 1) + mat_bytes(&l->sh_gu, 1);
-        b[DSP_EXP_UP] += mat_bytes(&l->gate_up, 1) / m->NE * m->K;
-        b[DSP_EXP_DOWN] += mat_bytes(&l->down, 1) / m->NE * m->K + mat_bytes(&l->sh_down, 1);
+        b[DSP_ROUTER] += mat_bytes(&l->router, 1);
+        /* ds_mat_rows of an expert tensor counts one expert's rows */
+        b[DSP_EXP_UP] += mat_bytes(&l->gate_up, m->K) + mat_bytes(&l->sh_gu, 1);
+        b[DSP_EXP_DOWN] += mat_bytes(&l->down, m->K) + mat_bytes(&l->sh_down, 1);
     }
     b[DSP_HEAD] = mat_bytes(&m->out, 1);
 }

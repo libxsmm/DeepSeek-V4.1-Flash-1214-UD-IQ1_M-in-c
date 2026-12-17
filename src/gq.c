@@ -840,7 +840,8 @@ static void name(float *const *Y, const int8_t *const *XQ, const float *const *D
     }                                                                                          \
 }
 
-#if defined(__AVX512VBMI__)
+/* icx 2026.0 crashes (post-RA physreg copy) on these kernels: gcc only */
+#if defined(__AVX512VBMI__) && !defined(__INTEL_LLVM_COMPILER)
 #define DS_XXS_V 1
 /* IQ2_XXS / IQ3_XXS side data of a whole block in a few vector ops instead of ~25 scalar uops per
  * 64 weights: the 8 sign/scale words (one per 32-block, as the low or high dword of qword q =
