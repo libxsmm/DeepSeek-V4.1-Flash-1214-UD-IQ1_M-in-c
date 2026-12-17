@@ -31,7 +31,7 @@ static int type_of(const char *s)
         { "f32", DS_F32 }, { "bf16", DS_BF16 }, { "q8_0", DS_Q8_0 }, { "q6_k", DS_Q6_K },
         { "iq2_xs", DS_IQ2_XS }, { "iq3_xxs", DS_IQ3_XXS }, { "iq4_xs", DS_IQ4_XS },
         { "iq2_xxs", DS_IQ2_XXS }, { "iq2_s", DS_IQ2_S }, { "iq3_s", DS_IQ3_S }, { "mxfp4", DS_MXFP4 },
-        { "iq1_s", DS_IQ1_S }, { "q5_k", DS_Q5_K } };
+        { "iq1_s", DS_IQ1_S }, { "q5_k", DS_Q5_K }, { "iq1_sr", DS_IQ1_SR }, { "iq2_xxsr", DS_IQ2_XXSR } };
     for (size_t i = 0; i < sizeof tt / sizeof *tt; i++) if (!strcmp(s, tt[i].n)) return tt[i].t;
     return -1;
 }
@@ -48,10 +48,10 @@ static void fill(int t, unsigned char *p, size_t bytes, unsigned seed)
     case DS_IQ2_XS: bb = 74; break;
     case DS_IQ3_XXS: bb = 98; break;
     case DS_IQ4_XS: bb = 136; break;
-    case DS_IQ2_XXS: bb = 66; break;
+    case DS_IQ2_XXS: case DS_IQ2_XXSR: bb = 66; break;
     case DS_IQ2_S: bb = 82; break;
     case DS_IQ3_S: bb = 110; break;
-    case DS_IQ1_S: bb = 50; break;
+    case DS_IQ1_S: case DS_IQ1_SR: bb = 50; break;
     case DS_Q5_K: bb = 176; break;
     case DS_MXFP4: bb = 17; off = -1; break;
     case DS_F32: for (size_t i = 0; i + 4 <= bytes; i += 4) { const float f = 0.01f; memcpy(p + i, &f, 4); } return;
@@ -62,6 +62,8 @@ static void fill(int t, unsigned char *p, size_t bytes, unsigned seed)
         return;
     }
     for (size_t b = 0; b + bb <= bytes; b += bb) { const uint16_t h = 0x2000; memcpy(p + b + off, &h, 2); }
+    if (t == DS_IQ1_SR) { int tt = DS_IQ1_S; ds_repack(&tt, p, bytes / bb * bb); }
+    if (t == DS_IQ2_XXSR) { int tt = DS_IQ2_XXS; ds_repack(&tt, p, bytes / bb * bb); }
 }
 
 static int cmpd(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }

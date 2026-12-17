@@ -385,10 +385,41 @@ static int load_layers(DsModel *m)
     return 0;
 }
 
+/* routed expert matrices into the engine's repacked layouts (ds_repack); DS_REPACK bits: 1 IQ1_S,
+ * 2 IQ2_XXS (default 3; 0 keeps ggml's) */
+static void repack(DsModel *m)
+{
+    const int rp = getenv("DS_REPACK") ? atoi(getenv("DS_REPACK")) : 3;
+    if (!rp) return;
+    for (int il = 0; il < m->L; il++) {
+        DsMat *ws[2] = { &m->layer[il].gate_up, &m->layer[il].down };
+        for (int k = 0; k < 2; k++) {
+            DsMat *w = ws[k];
+            if (!(w->type == DS_IQ1_S && (rp & 1)) && !(w->type == DS_IQ2_XXS && (rp & 2))) continue;
+            const int t0 = w->type;
+            int t1 = t0;
+            for (int g = 0; g < w->ng; g++) {
+                const size_t bb = ds_row_bytes(t0, DS_QK), nb = (size_t)ds_mat_rows(w, g) * w->rb * (size_t)w->nexp / bb;
+                const long nch = (long)((nb + 16383) / 16384);
+                unsigned char *p = w->gp[g];
+#pragma omp parallel for schedule(dynamic, 1)
+                for (long c = 0; c < nch; c++) {
+                    const size_t b0 = nb * (size_t)c / (size_t)nch, b1 = nb * (size_t)(c + 1) / (size_t)nch;
+                    int tt = t0;
+                    ds_repack(&tt, p + b0 * bb, (b1 - b0) * bb);
+                }
+            }
+            ds_repack(&t1, NULL, 0);
+            w->type = t1;
+        }
+    }
+}
+
 /* read every pending range, then a node-local copy of the small-tensor arena per group */
 static int finish(DsModel *m)
 {
     if (load_flush(m)) return -1;
+    repack(m);
     for (int gg = 0; gg < ds_g.ng; gg++) {
         char *rep = (char *)ds_alloc_node(arena_used, ds_g.node[gg]);
         if (!rep) return -1;

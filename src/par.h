@@ -20,7 +20,7 @@ extern int ds_sync_off;
 /* DS_PUSH (default 1): producers write their rows into every group's replica and a gather only
  * waits for the groups' flags; 0: each group pulls the others' slices */
 extern int ds_push;
-static inline void gsync(const Me *me) { if (!ds_sync_off) ds_group_barrier(me->g, me->r, me->n); }
+static inline void gsync(const Me *me) { ds_gq_epoch++; if (!ds_sync_off) ds_group_barrier(me->g, me->r, me->n); }
 static inline int own(int c, int nch, const Me *me) { return (int)((long)c * me->n / nch) == me->r; }
 static inline Me ds_me(void)
 {

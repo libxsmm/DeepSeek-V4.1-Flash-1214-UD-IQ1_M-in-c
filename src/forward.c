@@ -402,7 +402,9 @@ static int tcost(int t)
     case DS_Q8_0: case DS_Q6_K: case DS_F32: case DS_BF16: return 100;
     case DS_Q5_K: return 106;
     case DS_IQ1_S: return 153;
+    case DS_IQ1_SR: return 147;
     case DS_IQ2_XXS: return 139;
+    case DS_IQ2_XXSR: return 121;
     case DS_IQ2_XS: return 119;
     case DS_IQ2_S: return 124;
     default: return 130;
@@ -438,6 +440,7 @@ static int tr_n[DS_PROF_MAXT], ds_trace_step = -2;
 static void arrive_wait(DsState *s, int k, uint64_t seq, uint64_t target, const Me *me)
 {
     const int G = ds_g.ng, g = me->g;
+    ds_gq_epoch++;
     if (ds_sync_off) return;
     if (G == 1) { gsync(me); return; }
     if (ds_push_nt) _mm_sfence();
@@ -511,6 +514,7 @@ void ds_gather_v(DsFlag *const *sy, int k, int ka, uint64_t target, const DsGSeg
 {
     static int bar = -1;
     if (bar < 0) bar = getenv("DS_GATHER_BAR") ? atoi(getenv("DS_GATHER_BAR")) : 0;
+    ds_gq_epoch++;
     const int G = ds_g.ng, g = me->g;
     if (ds_sync_off) return;
     if (G == 1) { gsync(me); return; }

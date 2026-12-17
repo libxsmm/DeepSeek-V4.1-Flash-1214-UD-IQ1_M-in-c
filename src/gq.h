@@ -24,7 +24,9 @@
 /* ggml type ids, as stored in GGUF tensor infos */
 enum { DS_F32 = 0, DS_F16 = 1, DS_Q8_0 = 8, DS_Q5_K = 13, DS_Q6_K = 14, DS_IQ2_XXS = 16, DS_IQ2_XS = 17,
        DS_IQ3_XXS = 18, DS_IQ1_S = 19, DS_IQ4_NL = 20, DS_IQ3_S = 21, DS_IQ2_S = 22, DS_IQ4_XS = 23,
-       DS_BF16 = 30, DS_MXFP4 = 39 };
+       DS_BF16 = 30, DS_MXFP4 = 39,
+       /* engine-internal layouts (same bytes, repacked at load by ds_repack) */
+       DS_IQ1_SR = 1019, DS_IQ2_XXSR = 1016 };
 
 #define DS_QK 256
 
@@ -38,13 +40,15 @@ static inline size_t ds_row_bytes(int t, int64_t in)
     case DS_Q8_0:    return in % 32 ? 0 : (size_t)in / 32 * 34;
     case DS_Q5_K:    return in % DS_QK ? 0 : (size_t)in / DS_QK * 176;
     case DS_Q6_K:    return in % DS_QK ? 0 : (size_t)in / DS_QK * 210;
-    case DS_IQ2_XXS: return in % DS_QK ? 0 : (size_t)in / DS_QK * 66;
+    case DS_IQ2_XXS:
+    case DS_IQ2_XXSR: return in % DS_QK ? 0 : (size_t)in / DS_QK * 66;
     case DS_IQ2_XS:  return in % DS_QK ? 0 : (size_t)in / DS_QK * 74;
     case DS_IQ2_S:   return in % DS_QK ? 0 : (size_t)in / DS_QK * 82;
     case DS_IQ3_XXS: return in % DS_QK ? 0 : (size_t)in / DS_QK * 98;
     case DS_IQ3_S:   return in % DS_QK ? 0 : (size_t)in / DS_QK * 110;
     case DS_IQ4_XS:  return in % DS_QK ? 0 : (size_t)in / DS_QK * 136;
-    case DS_IQ1_S:   return in % DS_QK ? 0 : (size_t)in / DS_QK * 50;
+    case DS_IQ1_S:
+    case DS_IQ1_SR:  return in % DS_QK ? 0 : (size_t)in / DS_QK * 50;
     case DS_IQ4_NL:  return in % 32 ? 0 : (size_t)in / 32 * 18;
     case DS_MXFP4:   return in % 32 ? 0 : (size_t)in / 32 * 17;
     default:         return 0;
@@ -55,10 +59,17 @@ const char *ds_type_name(int t);
 
 /* prefetch distances in bytes ahead of the weight stream; ds_gq_init reads DS_PF, DS_PF_IQ */
 extern int ds_pf, ds_pf_iq;
+/* per-thread epoch the caller bumps whenever activation buffers may have changed (every sync):
+ * kernels may reuse per-activation preparation within one epoch (0: never) */
+extern __thread unsigned ds_gq_epoch;
 void ds_gq_init(void);
 
 /* Dequantise n weights (a block multiple) of type t to fp32, exactly as ggml does. */
 void ds_dequant(int t, const void *src, float *dst, int64_t n);
+
+/* Repack `bytes` of rows of type *t in place into the engine's faster layout of the same size, if
+ * it has one (IQ1_S -> DS_IQ1_SR, IQ2_XXS -> DS_IQ2_XXSR: ordered by step, see gq.c); updates *t. */
+void ds_repack(int *t, void *p, size_t bytes);
 
 /* y[o] = W[o] . x for o in [o0, o1); W points at row 0, rows of `in` weights of type t.
  * in must be a multiple of 64 (and of the type's block). */

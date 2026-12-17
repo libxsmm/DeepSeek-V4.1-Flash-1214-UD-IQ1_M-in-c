@@ -24,10 +24,10 @@ static void fill(int t, unsigned char *p, int rows, int in)
     case DS_IQ2_XS: bb = 74; nd = 1; break;
     case DS_IQ3_XXS: bb = 98; nd = 1; break;
     case DS_IQ4_XS: bb = 136; nd = 1; break;
-    case DS_IQ2_XXS: bb = 66; nd = 1; break;
+    case DS_IQ2_XXS: case DS_IQ2_XXSR: bb = 66; nd = 1; break;
     case DS_IQ2_S: bb = 82; nd = 1; break;
     case DS_IQ3_S: bb = 110; nd = 1; break;
-    case DS_IQ1_S: bb = 50; nd = 1; break;
+    case DS_IQ1_S: case DS_IQ1_SR: bb = 50; nd = 1; break;
     case DS_IQ4_NL: bb = 18; nd = 1; break;
     case DS_MXFP4:   /* E8M0 scales 2^-10 .. 2^-3 */
         for (size_t b = 0; b < rb * rows / 17; b++) p[b * 17] = (unsigned char)(118 + rnd() % 8);
@@ -51,8 +51,8 @@ static void fill(int t, unsigned char *p, int rows, int in)
 
 int main(void)
 {
-    const int types[] = { DS_F32, DS_BF16, DS_Q8_0, DS_Q5_K, DS_Q6_K, DS_IQ1_S, DS_IQ2_XS, DS_IQ3_XXS, DS_IQ4_XS,
-                          DS_IQ2_XXS, DS_IQ2_S, DS_IQ3_S, DS_MXFP4, DS_IQ4_NL };
+    const int types[] = { DS_F32, DS_BF16, DS_Q8_0, DS_Q5_K, DS_Q6_K, DS_IQ1_S, DS_IQ1_SR, DS_IQ2_XS, DS_IQ3_XXS, DS_IQ4_XS,
+                          DS_IQ2_XXS, DS_IQ2_XXSR, DS_IQ2_S, DS_IQ3_S, DS_MXFP4, DS_IQ4_NL };
     const int ins[] = { 256, 2304, 4608 };
     const int rows = 37;
     int fails = 0;
@@ -64,6 +64,16 @@ int main(void)
             float *Wf = (float *)malloc(sizeof(float) * (size_t)rows * in), *x = (float *)malloc(sizeof(float) * in);
             float y[64], yr[64], yq[64];
             fill(t, W, rows, in);
+            /* the repacked layouts: ggml blocks repacked; results against the ggml type's kernels */
+            unsigned char *Wo = NULL;
+            const int src = t == DS_IQ1_SR ? DS_IQ1_S : t == DS_IQ2_XXSR ? DS_IQ2_XXS : -1;
+            if (src >= 0) {
+                int tt = src;
+                Wo = (unsigned char *)malloc(rb * rows);
+                memcpy(Wo, W, rb * rows);
+                ds_repack(&tt, W, rb * rows);
+                if (tt != t) { printf("repack failed\n"); return 1; }
+            }
             for (int i = 0; i < in; i++) x[i] = frnd();
             for (int r = 0; r < rows; r++) ds_dequant(t, W + (size_t)r * rb, Wf + (size_t)r * in, in);
             ds_rows(t, y, x, W, in, 0, rows);
@@ -116,6 +126,25 @@ int main(void)
                 q8err = sqrt(num / den);
                 bad |= q8err > 2e-2;
                 free(xq);
+            }
+            if (Wo) {
+                /* exact path bit-identical to the ggml type; int8 the same integers, fp32 lane sums reordered */
+                float y1[64], ys1[64], ysr[64];
+                ds_rows(src, y1, x, Wo, in, 0, rows);
+                bad |= memcmp(y1, y, sizeof(float) * rows) != 0;
+                int8_t *xq = (int8_t *)malloc(in);
+                float dx[64];
+                ds_quant_x(xq, dx, x, in);
+                ds_rows_q8(src, ys1, xq, dx, Wo, in, 0, rows);
+                ds_rows_q8(t, ysr, xq, dx, W, in, 0, rows);
+                /* against the rows' largest output: a cancelling row's fp32 error is the partials' */
+                double md = 0, ym = 1e-30;
+                for (int r = 0; r < rows; r++) { md = fmax(md, fabs(ys1[r] - ysr[r])); ym = fmax(ym, fabs(ys1[r])); }
+                md /= ym;
+                bad |= md > 2e-6;
+                printf("  %s int8 vs %s int8: max diff / max |y| %.2e\n", ds_type_name(t), ds_type_name(src), md);
+                free(xq);
+                free(Wo);
             }
             printf("%-8s in %5d: fused == dequant+f32, T-token == 1-token %s%s", ds_type_name(t), in, bad ? "FAIL" : "ok",
                    ds_have_q8(t) ? "" : "\n");
