@@ -7,7 +7,7 @@ ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c
 MODEL=/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf
 S=$ROOT/work/snap-dev
 mkdir -p "$S" "$ROOT/work/runs/dev"
-rsync -a --delete "$ROOT/src" "$ROOT/third_party" "$ROOT/Makefile" "$S/"
+rsync -ac --delete "$ROOT/src" "$ROOT/third_party" "$ROOT/Makefile" "$S/"
 make -C "$S" -j64 BUILD=build BIN=bin bin/ds41 2>&1 | grep -E " error|warning: [^‘]" || true
 IDS=${IDS:-$(paste -sd, "$ROOT/work/runs/long/unsloth.ids")}
 IFS=';' read -ra CF <<< "$1"
