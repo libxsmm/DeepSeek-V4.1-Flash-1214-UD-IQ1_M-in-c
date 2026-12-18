@@ -313,8 +313,29 @@ static void iq1sr_unpack(const BIQ1S *r, BIQ1S *c)
         for (int j = 0; j < 4; j++) c->qs[4 * b + j] = r->qs[8 * j + b];
 }
 
-void ds_repack(int *t, void *p, size_t bytes)
+/* rows of the /r layouts: the nb fp16 block scales first, then the nb blocks without them (the
+ * kernels convert a row's scales once instead of per block) */
+#define RH_MAXNB 64
+static void row_hdr_pack(unsigned char *row, int nb, int bsz)
 {
+    unsigned char tmp[RH_MAXNB * 66];
+    memcpy(tmp, row, (size_t)nb * bsz);
+    for (int i = 0; i < nb; i++) {
+        memcpy(row + 2 * i, tmp + (size_t)i * bsz, 2);
+        memcpy(row + 2 * nb + (size_t)i * (bsz - 2), tmp + (size_t)i * bsz + 2, bsz - 2);
+    }
+}
+static void row_hdr_block(const unsigned char *row, int nb, int bsz, int i, void *blk)
+{
+    memcpy(blk, row + 2 * i, 2);
+    memcpy((unsigned char *)blk + 2, row + 2 * nb + (size_t)i * (bsz - 2), bsz - 2);
+}
+
+void ds_repack(int *t, void *p, size_t bytes, int in)
+{
+    const int nb = in / DS_QK;
+    if (in % DS_QK || nb > RH_MAXNB || (*t != DS_IQ2_XXS && *t != DS_IQ1_S)) return;
+    const int bsz = *t == DS_IQ2_XXS ? (int)sizeof(BIQ2XXS) : (int)sizeof(BIQ1S);
     if (*t == DS_IQ2_XXS) {
         BIQ2XXS *b = (BIQ2XXS *)p;
         for (size_t i = 0; i < bytes / sizeof(BIQ2XXS); i++) {
@@ -334,17 +355,17 @@ void ds_repack(int *t, void *p, size_t bytes)
             memcpy(b[i].qs, r, 64);
         }
         *t = DS_IQ2_XXSR;
-        return;
+    } else {
+        BIQ1S *b = (BIQ1S *)p;
+        for (size_t i = 0; i < bytes / sizeof(BIQ1S); i++) {
+            uint8_t q[32];
+            for (int bb = 0; bb < 8; bb++)
+                for (int j = 0; j < 4; j++) q[8 * j + bb] = b[i].qs[4 * bb + j];
+            memcpy(b[i].qs, q, 32);
+        }
+        *t = DS_IQ1_SR;
     }
-    if (*t != DS_IQ1_S) return;
-    BIQ1S *b = (BIQ1S *)p;
-    for (size_t i = 0; i < bytes / sizeof(BIQ1S); i++) {
-        uint8_t q[32];
-        for (int bb = 0; bb < 8; bb++)
-            for (int j = 0; j < 4; j++) q[8 * j + bb] = b[i].qs[4 * bb + j];
-        memcpy(b[i].qs, q, 32);
-    }
-    *t = DS_IQ1_SR;
+    for (size_t o = 0; o + (size_t)nb * bsz <= bytes; o += (size_t)nb * bsz) row_hdr_pack((unsigned char *)p + o, nb, bsz);
 }
 
 /* DS_IQ2_XXSR: an IQ2_XXS block ordered by step, same 66 bytes: qs bytes 8 j + g = grid index of
@@ -397,17 +418,19 @@ void ds_dequant(int t, const void *src, float *dst, int64_t n)
     case DS_IQ3_S: for (int64_t i = 0; i < n / DS_QK; i++) deq_iq3s((const BIQ3S *)p + i, dst + i * DS_QK); break;
     case DS_MXFP4: for (int64_t i = 0; i < n / 32; i++) deq_mxfp4((const BMXFP4 *)p + i, dst + i * 32); break;
     case DS_IQ1_S: for (int64_t i = 0; i < n / DS_QK; i++) deq_iq1s((const BIQ1S *)p + i, dst + i * DS_QK); break;
-    case DS_IQ1_SR:
+    case DS_IQ1_SR:   /* one row */
         for (int64_t i = 0; i < n / DS_QK; i++) {
-            BIQ1S c;
-            iq1sr_unpack((const BIQ1S *)p + i, &c);
+            BIQ1S rb, c;
+            row_hdr_block(p, (int)(n / DS_QK), (int)sizeof(BIQ1S), (int)i, &rb);
+            iq1sr_unpack(&rb, &c);
             deq_iq1s(&c, dst + i * DS_QK);
         }
         break;
-    case DS_IQ2_XXSR:
+    case DS_IQ2_XXSR:   /* one row */
         for (int64_t i = 0; i < n / DS_QK; i++) {
-            BIQ2XXS c;
-            iq2xxsr_unpack((const BIQ2XXS *)p + i, &c);
+            BIQ2XXS rb, c;
+            row_hdr_block(p, (int)(n / DS_QK), (int)sizeof(BIQ2XXS), (int)i, &rb);
+            iq2xxsr_unpack(&rb, &c);
             deq_iq2xxs(&c, dst + i * DS_QK);
         }
         break;
@@ -963,8 +986,12 @@ static void iq1sr_rows_P(float *const *Y, const float *const *X, int T, const vo
     const size_t rb = ds_row_bytes(DS_IQ1_SR, in);
     BIQ1S c[64];
     for (int o = o0; o < o1; o++) {
-        const BIQ1S *r = (const BIQ1S *)((const unsigned char *)W + (size_t)o * rb);
-        for (int i = 0; i < in / DS_QK; i++) iq1sr_unpack(r + i, &c[i]);
+        const unsigned char *r = (const unsigned char *)W + (size_t)o * rb;
+        for (int i = 0; i < in / DS_QK; i++) {
+            BIQ1S rb1;
+            row_hdr_block(r, in / DS_QK, (int)sizeof(BIQ1S), i, &rb1);
+            iq1sr_unpack(&rb1, &c[i]);
+        }
         for (int t = 0; t < T; t += GMAX) {
             const int G = T - t < GMAX ? T - t : GMAX;
             GDISPATCH(iq1s_row_g, Y + t, X + t, c, in, o);
@@ -976,8 +1003,12 @@ static void iq2xxsr_rows_P(float *const *Y, const float *const *X, int T, const 
     const size_t rb = ds_row_bytes(DS_IQ2_XXSR, in);
     BIQ2XXS c[64];
     for (int o = o0; o < o1; o++) {
-        const BIQ2XXS *r = (const BIQ2XXS *)((const unsigned char *)W + (size_t)o * rb);
-        for (int i = 0; i < in / DS_QK; i++) iq2xxsr_unpack(r + i, &c[i]);
+        const unsigned char *r = (const unsigned char *)W + (size_t)o * rb;
+        for (int i = 0; i < in / DS_QK; i++) {
+            BIQ2XXS rb1;
+            row_hdr_block(r, in / DS_QK, (int)sizeof(BIQ2XXS), i, &rb1);
+            iq2xxsr_unpack(&rb1, &c[i]);
+        }
         for (int t = 0; t < T; t += GMAX) {
             const int G = T - t < GMAX ? T - t : GMAX;
             GDISPATCH(iq2xxs_row_g, Y + t, X + t, c, in, o);
@@ -1636,14 +1667,32 @@ static void iq1s_rows_q8_P(float *const *Y, const int8_t *const *XQ, const float
     }
 }
 
+typedef struct { uint8_t qs[DS_QK / 8]; uint16_t qh[DS_QK / 32]; } __attribute__((packed)) BIQ1SB;   /* /r body: 48 */
+typedef struct { uint16_t qs[DS_QK / 8]; } BIQ2XXSB;                                               /* /r body: 64 */
+
+/* d * dx / 8 of a /r row's nb blocks for G tokens (the header's fp16 scales, 16 at a time) */
+AI void rh_scales(float (*dd)[RH_MAXNB], const uint16_t *hd, const float *const *DX, int nb, const int G)
+{
+    for (int ib = 0; ib < nb; ib += 16) {
+        const __mmask16 m = nb - ib >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << (nb - ib)) - 1);
+        const __m512 d = _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(m, hd + ib));
+        for (int g = 0; g < G; g++)
+            _mm512_mask_storeu_ps(dd[g] + ib, m, _mm512_mul_ps(_mm512_mul_ps(d, _mm512_maskz_loadu_ps(m, DX[g] + ib)), _mm512_set1_ps(0.125f)));
+    }
+}
+
 /* IQ1_SR (the step-ordered layout): step j's gather of the groups j of the eight 32-blocks puts
  * block b in lanes 2b, 2b+1, so with the activations permuted the same way once per call, one
  * vpdpbusd per 64 weights accumulates straight into per-block lanes for all four steps and the
  * (2s + 1) scales go on once per 256 (one vpdpwssd, |lane| <= 4064 fits int16): no per-64 scale
  * permute or vpdpwssd. Same integers as IQ1_S per block, fp32 lanes summed in another order. */
 AI void iq1sr_row_q8_g(float *const *Y, const int8_t *const *XP, const float *const *DX, const int32_t *const *S32,
-                       const BIQ1S *b, int in, int o, const int G)
+                       const unsigned char *row, int in, int o, const int G)
 {
+    const int nb = in / DS_QK;
+    const BIQ1SB *b = (const BIQ1SB *)(row + 2 * nb);
+    float dd[GMAX][RH_MAXNB] __attribute__((aligned(64)));
+    rh_scales(dd, (const uint16_t *)row, DX, nb, G);
     const __m512i dup = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7);
     const __m512i pair = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
     /* field l of a block's qh word to bits 8-10: rotate left by 8 - 3l (steps 0, 1 | 2, 3) */
@@ -1675,7 +1724,6 @@ AI void iq1sr_row_q8_g(float *const *Y, const int8_t *const *XP, const float *co
         const __m512i top = _mm512_srli_epi32(q32, 12);
         const __m512i CV = _mm512_permutexvar_epi32(pair, _mm512_permutexvar_epi32(top, lut_s8));
         const __m256i C2 = _mm512_castsi512_si256(_mm512_permutexvar_epi32(top, lut_c2));
-        const float d = h2f(b->d);
         for (int g = 0; g < G; g++) {
             const int8_t *xp = XP[g] + i;
             const __m512i a = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), u0, _mm512_load_si512((const void *)xp)),
@@ -1684,7 +1732,7 @@ AI void iq1sr_row_q8_g(float *const *Y, const int8_t *const *XP, const float *co
                                                   u3, _mm512_load_si512((const void *)(xp + 192)));
             const __m256i dl = _mm256_dpwssd_epi32(_mm256_setzero_si256(), _mm256_load_si256((const __m256i *)(S32[g] + i / 32)), C2);
             const __m512i blk = _mm512_dpwssd_epi32(_mm512_zextsi256_si512(dl), _mm512_add_epi32(a, c), CV);
-            facc[g] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(blk), _mm512_set1_ps(d * DX[g][i / DS_QK] * 0.125f), facc[g]);
+            facc[g] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(blk), _mm512_set1_ps(dd[g][i / DS_QK]), facc[g]);
         }
     }
     for (int g = 0; g < G; g++) Y[g][o] = _mm512_reduce_add_ps(facc[g]);
@@ -1742,7 +1790,7 @@ static void iq1sr_rows_q8_P(float *const *Y, const int8_t *const *XQ, const floa
     const int8_t *XP[DS_MAXT];
     xstep_prep(XQ, T, in, XP, S32);
     for (int o = o0; o < o1; o++) {
-        const BIQ1S *r = (const BIQ1S *)((const unsigned char *)W + (size_t)o * rb);
+        const unsigned char *r = (const unsigned char *)W + (size_t)o * rb;
         for (int t = 0; t < T; t += GMAX) {
             const int G = T - t < GMAX ? T - t : GMAX;
             GDISPATCH(iq1sr_row_q8_g, Y + t, XP + t, DX + t, S32 + t, r, in, o);
@@ -1756,9 +1804,13 @@ static void iq1sr_rows_q8_P(float *const *Y, const int8_t *const *XQ, const floa
  * block constant, so the four vpdpbusd accumulate straight into per-block lanes and the (2s + 1)
  * scales go on once per 256 (vpmulld): no per-64 scale permute or vpdpwssd. Same integers per
  * block as IQ2_XXS, fp32 lane sums in another order. */
-AI void iq2xxsr_row_q8_g(float *const *Y, const int8_t *const *XP, const float *const *DX, const BIQ2XXS *b,
+AI void iq2xxsr_row_q8_g(float *const *Y, const int8_t *const *XP, const float *const *DX, const unsigned char *row,
                          int in, int o, const int G)
 {
+    const int nb = in / DS_QK;
+    const BIQ2XXSB *b = (const BIQ2XXSB *)(row + 2 * nb);
+    float dd[GMAX][RH_MAXNB] __attribute__((aligned(64)));
+    rh_scales(dd, (const uint16_t *)row, DX, nb, G);
     const __m512i ks0 = _mm512_load_si512(ksigns_iq2xs), ks1 = _mm512_load_si512(ksigns_iq2xs + 64);
     const __m256i ctl = _mm256_set1_epi64x(0x312A231C150E0700LL);   /* fields at bits 0, 7, .., 49 */
     /* lanes 4 j .. 4 j + 3: dword 2 j (scale byte of qword j, times 2), low nibble for blocks 2 j */
@@ -1789,10 +1841,8 @@ AI void iq2xxsr_row_q8_g(float *const *Y, const int8_t *const *XP, const float *
                 iacc[g] = _mm512_dpbusd_epi32(iacc[g], mag, _mm512_mask_sub_epi8(xv, neg, _mm512_setzero_si512(), xv));
             }
         }
-        const float d = h2f(b->d);
         for (int g = 0; g < G; g++)
-            facc[g] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_mullo_epi32(iacc[g], SCV)),
-                                      _mm512_set1_ps(d * DX[g][i / DS_QK] * 0.125f), facc[g]);
+            facc[g] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_mullo_epi32(iacc[g], SCV)), _mm512_set1_ps(dd[g][i / DS_QK]), facc[g]);
     }
     for (int g = 0; g < G; g++) Y[g][o] = _mm512_reduce_add_ps(facc[g]);
 }
@@ -1805,7 +1855,7 @@ static void iq2xxsr_rows_q8_P(float *const *Y, const int8_t *const *XQ, const fl
     const int8_t *XP[DS_MAXT];
     xstep_prep(XQ, T, in, XP, S32);
     for (int o = o0; o < o1; o++) {
-        const BIQ2XXS *r = (const BIQ2XXS *)((const unsigned char *)W + (size_t)o * rb);
+        const unsigned char *r = (const unsigned char *)W + (size_t)o * rb;
         for (int t = 0; t < T; t += GMAX) {
             const int G = T - t < GMAX ? T - t : GMAX;
             GDISPATCH(iq2xxsr_row_q8_g, Y + t, XP + t, DX + t, r, in, o);

@@ -71,7 +71,7 @@ int main(void)
                 int tt = src;
                 Wo = (unsigned char *)malloc(rb * rows);
                 memcpy(Wo, W, rb * rows);
-                ds_repack(&tt, W, rb * rows);
+                ds_repack(&tt, W, rb * rows, in);
                 if (tt != t) { printf("repack failed\n"); return 1; }
             }
             for (int i = 0; i < in; i++) x[i] = frnd();

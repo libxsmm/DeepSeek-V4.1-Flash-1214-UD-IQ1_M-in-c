@@ -37,8 +37,9 @@ static int type_of(const char *s)
 }
 
 /* valid blocks: random codes, small positive fp16 scales */
-static void fill(int t, unsigned char *p, size_t bytes, unsigned seed)
+static void fill(int t, unsigned char *p, size_t bytes, unsigned seed, int kin)
 {
+    const size_t rbk = ds_row_bytes(t, kin);
     unsigned long long r = 0x9E3779B97F4A7C15ull ^ seed;
     for (size_t i = 0; i < bytes; i++) { r ^= r << 13; r ^= r >> 7; r ^= r << 17; p[i] = (unsigned char)r; }
     int bb = 0, off = 0;
@@ -62,8 +63,8 @@ static void fill(int t, unsigned char *p, size_t bytes, unsigned seed)
         return;
     }
     for (size_t b = 0; b + bb <= bytes; b += bb) { const uint16_t h = 0x2000; memcpy(p + b + off, &h, 2); }
-    if (t == DS_IQ1_SR) { int tt = DS_IQ1_S; ds_repack(&tt, p, bytes / bb * bb); }
-    if (t == DS_IQ2_XXSR) { int tt = DS_IQ2_XXS; ds_repack(&tt, p, bytes / bb * bb); }
+    if (t == DS_IQ1_SR) { int tt = DS_IQ1_S; ds_repack(&tt, p, bytes / rbk * rbk, kin); }
+    if (t == DS_IQ2_XXSR) { int tt = DS_IQ2_XXS; ds_repack(&tt, p, bytes / rbk * rbk, kin); }
 }
 
 static int cmpd(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
@@ -125,7 +126,7 @@ int main(int argc, char **argv)
         const long rows = (256 << 10) / (long)rb;
         unsigned char *W = (unsigned char *)aligned_alloc(64, (size_t)rows * rb + 64);
         float *y = (float *)malloc(sizeof(float) * rows);
-        fill(t, W, (size_t)rows * rb, 1);
+        fill(t, W, (size_t)rows * rb, 1, in);
         int reps = 1;
         double dt = 0;
         for (;;) {
@@ -149,7 +150,7 @@ int main(int argc, char **argv)
 #pragma omp parallel
     {
         const long lo = rows * omp_get_thread_num() / nth, hi = rows * (omp_get_thread_num() + 1) / nth;
-        fill(t, W + (size_t)lo * rb, (size_t)(hi - lo) * rb, (unsigned)omp_get_thread_num());
+        fill(t, W + (size_t)lo * rb, (size_t)(hi - lo) * rb, (unsigned)omp_get_thread_num(), in);
     }
     /* KB_CHUNK=c: each thread's rows as chunks of c rows in a scattered order (separate streams,
      * like the routed experts' items) */

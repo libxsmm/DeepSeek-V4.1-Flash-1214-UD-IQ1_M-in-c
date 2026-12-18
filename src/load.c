@@ -399,17 +399,16 @@ static void repack(DsModel *m)
             const int t0 = w->type;
             int t1 = t0;
             for (int g = 0; g < w->ng; g++) {
-                const size_t bb = ds_row_bytes(t0, DS_QK), nb = (size_t)ds_mat_rows(w, g) * w->rb * (size_t)w->nexp / bb;
-                const long nch = (long)((nb + 16383) / 16384);
+                const long nr = (long)ds_mat_rows(w, g) * w->nexp, nch = (nr + 255) / 256;
                 unsigned char *p = w->gp[g];
 #pragma omp parallel for schedule(dynamic, 1)
                 for (long c = 0; c < nch; c++) {
-                    const size_t b0 = nb * (size_t)c / (size_t)nch, b1 = nb * (size_t)(c + 1) / (size_t)nch;
+                    const long r0 = nr * c / nch, r1 = nr * (c + 1) / nch;
                     int tt = t0;
-                    ds_repack(&tt, p + b0 * bb, (b1 - b0) * bb);
+                    ds_repack(&tt, p + (size_t)r0 * w->rb, (size_t)(r1 - r0) * w->rb, w->in);
                 }
             }
-            ds_repack(&t1, NULL, 0);
+            ds_repack(&t1, NULL, 0, w->in);
             w->type = t1;
         }
     }

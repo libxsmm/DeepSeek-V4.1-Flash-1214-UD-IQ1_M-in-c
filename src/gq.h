@@ -71,8 +71,9 @@ void ds_gq_init(void);
 void ds_dequant(int t, const void *src, float *dst, int64_t n);
 
 /* Repack `bytes` of rows of type *t in place into the engine's faster layout of the same size, if
- * it has one (IQ1_S -> DS_IQ1_SR, IQ2_XXS -> DS_IQ2_XXSR: ordered by step, see gq.c); updates *t. */
-void ds_repack(int *t, void *p, size_t bytes);
+ * it has one (IQ1_S -> DS_IQ1_SR, IQ2_XXS -> DS_IQ2_XXSR: ordered by step, the block scales first
+ * in each row, see gq.c); whole rows of `in` weights; updates *t. */
+void ds_repack(int *t, void *p, size_t bytes, int in);
 
 /* y[o] = W[o] . x for o in [o0, o1); W points at row 0, rows of `in` weights of type t.
  * in must be a multiple of 64 (and of the type's block). */
