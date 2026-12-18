@@ -4,7 +4,7 @@
 # (configs separated by ';') on the 29-token prompt with the profiler.
 set -uo pipefail
 ROOT=/data/nfs_home/egeorgan/kimi3_server/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-in-c
-MODEL=/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf
+MODEL=${MODEL:-/scratch/egeorgan/models/DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf}
 S=$ROOT/work/snap-dev
 mkdir -p "$S" "$ROOT/work/runs/dev"
 rsync -ac --delete "$ROOT/src" "$ROOT/third_party" "$ROOT/Makefile" "$S/"
