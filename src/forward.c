@@ -463,17 +463,31 @@ static int tr_n[DS_PROF_MAXT], ds_trace_step = -2;
 
 /* push mode: the producers already wrote every group's replica; arrive, the last arrival of the
  * group publishes its flag, then wait for all groups' flags (own: the group's writes are done) */
+/* with DS_ARRIVE_BAR, floats [lo, hi) of base[t] that rank 0 pushes after the group barrier and
+ * before publishing (pub_set before the gather; small fields written by many threads) */
+static __thread struct { const ptrdiff_t *rp; float *base[DS_MAXT]; int T, lo, hi; } pub;
+static void pub_set(const ptrdiff_t *rp, float *const *base, int T, int lo, int hi)
+{
+    pub.rp = rp;
+    for (int t = 0; t < T; t++) pub.base[t] = base[t];
+    pub.T = T; pub.lo = lo; pub.hi = hi;
+}
 static void arrive_wait(DsState *s, int k, uint64_t seq, uint64_t target, const Me *me)
 {
     const int G = ds_g.ng, g = me->g;
     ds_gq_epoch++;
     if (ds_sync_off) return;
-    if (G == 1) { gsync(me); return; }
+    if (G == 1) { gsync(me); pub.rp = NULL; return; }
     if (ds_push_nt) _mm_sfence();
     if (arrive_bar) {
         /* DS_ARRIVE_BAR: the group barrier is the arrival (no contended counter), rank 0 publishes */
         gsync(me);
-        if (me->r == 0) __atomic_store_n(&s->sy[g][k].v, seq, __ATOMIC_RELEASE);
+        if (me->r == 0) {
+            if (pub.rp)
+                for (int t = 0; t < pub.T; t++) push_rows(pub.rp, g, pub.base[t] + pub.lo, sizeof(float) * (size_t)(pub.hi - pub.lo));
+            __atomic_store_n(&s->sy[g][k].v, seq, __ATOMIC_RELEASE);
+        }
+        pub.rp = NULL;
     } else if (__atomic_add_fetch(&s->sy[g][NGATH].v, 1, __ATOMIC_ACQ_REL) == target)
         __atomic_store_n(&s->sy[g][k].v, seq, __ATOMIC_RELEASE);
     for (int h = 0; h < G; h++)
@@ -1131,8 +1145,11 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
             if ((q8_tr & TQ_WOA) && D % CH == 0 && ds_push) {
                 float *dq[DS_MAXT];
                 for (int t = 0; t < T; t++) dq[t] = bt[t].doq;
-                SYNC(DSP_ATTN);
-                group_push(&me, rp_doq, g, dq, T, m->h0[g] * D / CH, m->h1[g] * D / CH);
+                if (arrive_bar) pub_set(rp_doq, dq, T, m->h0[g] * D / CH, m->h1[g] * D / CH);
+                else {
+                    SYNC(DSP_ATTN);
+                    group_push(&me, rp_doq, g, dq, T, m->h0[g] * D / CH, m->h1[g] * D / CH);
+                }
             }
             {
                 /* the int8 copy travels as float units (4 values each), its scales per 256 */
@@ -1247,8 +1264,11 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 if (ds_push) {
                     float *rl[DS_MAXT];
                     for (int t = 0; t < T; t++) rl[t] = bt[t].rl;
-                    SYNC(DSP_ROUTER);
-                    group_push(&me, rp_rl, g, rl, T, nlo[g] * rkc, nhi[g] * rkc);
+                    if (arrive_bar) pub_set(rp_rl, rl, T, nlo[g] * rkc, nhi[g] * rkc);
+                    else {
+                        SYNC(DSP_ROUTER);
+                        group_push(&me, rp_rl, g, rl, T, nlo[g] * rkc, nhi[g] * rkc);
+                    }
                 }
                 if (T == 1 && ds_pfw) {
                     /* the shared expert pairs this thread will own (the item split depends on the
