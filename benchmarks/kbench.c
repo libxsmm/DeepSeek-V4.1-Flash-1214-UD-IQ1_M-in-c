@@ -151,12 +151,28 @@ int main(int argc, char **argv)
         const long lo = rows * omp_get_thread_num() / nth, hi = rows * (omp_get_thread_num() + 1) / nth;
         fill(t, W + (size_t)lo * rb, (size_t)(hi - lo) * rb, (unsigned)omp_get_thread_num());
     }
+    /* KB_CHUNK=c: each thread's rows as chunks of c rows in a scattered order (separate streams,
+     * like the routed experts' items) */
+    const long kc = getenv("KB_CHUNK") ? atol(getenv("KB_CHUNK")) : 0;
     for (int p = 0; p <= passes; p++) {
         const double t0 = now();
 #pragma omp parallel
         {
             const long lo = rows * omp_get_thread_num() / nth, hi = rows * (omp_get_thread_num() + 1) / nth;
-            if (q8) ds_rows_q8(t, y, xq, dx, W, in, (int)lo, (int)hi);
+            if (kc > 0) {
+                const long nc = (hi - lo + kc - 1) / kc;
+                long step = nc / 2 + 1;
+                for (;; step++) {
+                    long a = step, b = nc;
+                    while (b) { const long r = a % b; a = b; b = r; }
+                    if (a == 1) break;
+                }
+                for (long i = 0, c = 0; i < nc; i++, c = (c + step) % nc) {
+                    const long a = lo + c * kc, b = a + kc < hi ? a + kc : hi;
+                    if (q8) ds_rows_q8(t, y, xq, dx, W, in, (int)a, (int)b);
+                    else ds_rows(t, y, x, W, in, (int)a, (int)b);
+                }
+            } else if (q8) ds_rows_q8(t, y, xq, dx, W, in, (int)lo, (int)hi);
             else ds_rows(t, y, x, W, in, (int)lo, (int)hi);
         }
         const double dt = now() - t0;

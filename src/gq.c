@@ -46,6 +46,7 @@ _Static_assert(sizeof(BIQ4NL) == 18, "iq4_nl");
  * DS_PF / DS_PF_IQ override them (see ds_gq_init) */
 int ds_pf = 1024, ds_pf_iq = 1024;   /* GNR sweep (job 423102) best */
 __thread unsigned ds_gq_epoch;
+__thread const void *ds_pf_run;
 #define DS_PF ds_pf
 #define DS_PF_IQ ds_pf_iq
 
@@ -1865,7 +1866,10 @@ void ds_rows_q8_P(int t, float *const *Y, const int8_t *const *XQ, const float *
                   const void *W, int in, int o0, int o1)
 {
 #if defined(DS_VNNI)
-    ds_pf_lim = (const char *)W + (size_t)o1 * ds_row_bytes(t, in) - 64;
+    {
+        const char *lim = (const char *)W + (size_t)o1 * ds_row_bytes(t, in);
+        ds_pf_lim = (ds_pf_run && (uintptr_t)ds_pf_run > (uintptr_t)lim ? (const char *)ds_pf_run : lim) - 64;
+    }
     if (t == DS_IQ2_XS) { iq2xs_rows_q8_P(Y, XQ, DX, T, W, in, o0, o1); return; }
     if (t == DS_IQ3_XXS) { iq3xxs_rows_q8_P(Y, XQ, DX, T, W, in, o0, o1); return; }
     if (t == DS_IQ4_XS) { iq4xs_rows_q8_P(Y, XQ, DX, T, W, in, o0, o1); return; }

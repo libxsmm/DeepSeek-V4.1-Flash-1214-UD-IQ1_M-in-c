@@ -621,6 +621,7 @@ static void pair_act(const DsMat *w, int e, int g, int f0, int f1, int T, const 
 {
     float buf[DS_MAXT][64];
     const int nr = ds_mat_rows(w, g);
+    ds_pf_run = w->gp[g] + ((size_t)e * nr + 2 * (size_t)f1) * w->rb;
     for (int fa = f0; fa < f1; fa += 32) {
         const int fb = fa + 32 < f1 ? fa + 32 : f1;
         const unsigned char *W = w->gp[g] + ((size_t)e * nr + 2 * (size_t)fa) * w->rb;
@@ -638,6 +639,7 @@ static void pair_act(const DsMat *w, int e, int g, int f0, int f1, int T, const 
             }
         for (int t = 0; t < T; t++) push_rows(rp, g, A[t] + w->lo[g] + fa, sizeof(float) * (size_t)(fb - fa));
     }
+    ds_pf_run = NULL;
 }
 
 /* ------------------------------------------------------------------ forward */
@@ -1259,6 +1261,12 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                         for (int t = 0; t < T; t++) {
                             float *d = bt[t].rl + (size_t)(nlo[g] + e) * rkc + kc;
                             *d = ds_dotf(bt[t].xn + (size_t)kc * KC, w, KC);
+                            if (rkc == 1) {   /* whole rows: the routing's score, once here instead of by every thread */
+                                float v = 0.0f;
+                                v += *d;
+                                v *= ivf[t];
+                                *d = sqrtf(v > 20.0f ? v : log1pf(expf(v)));
+                            }
                         }
                     }
                 if (ds_push) {
@@ -1297,10 +1305,13 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                     const float *lg = bt[t].rl;
                     float sc[1024], pr[1024];
                     for (int e = 0; e < m->NE; e++) {
-                        float x = 0.0f;
-                        for (int kc = 0; kc < rkc; kc++) x += lg[(size_t)e * rkc + kc];
-                        x *= ivf[t];
-                        pr[e] = sqrtf(x > 20.0f ? x : log1pf(expf(x)));
+                        if (rkc == 1) pr[e] = lg[e];
+                        else {
+                            float x = 0.0f;
+                            for (int kc = 0; kc < rkc; kc++) x += lg[(size_t)e * rkc + kc];
+                            x *= ivf[t];
+                            pr[e] = sqrtf(x > 20.0f ? x : log1pf(expf(x)));
+                        }
                         sc[e] = pr[e] + pb[e];
                     }
                     int ix[DS_MAX_TOPK];
@@ -1351,6 +1362,19 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                 const size_t blo = tots * (size_t)me.r / (size_t)me.n, bhi = tots * (size_t)(me.r + 1) / (size_t)me.n;
                 uint64_t *ctr = &s->sy[g][NGATH + 1 + (il & 1)].v;
                 if (dyn_tail && me.r == 0) __atomic_store_n(&s->sy[g][NGATH + 1 + ((il + 1) & 1)].v, 0, __ATOMIC_RELAXED);
+                int pu = -1, pf0 = 0, pf1 = 0;   /* this thread's pending run of consecutive pairs of one expert */
+#define RUN_FLUSH() do { if (pu >= 0) {                                                                         \
+                        const float *X[DS_MAXT], *XD[DS_MAXT];                                                  \
+                        const int8_t *XQ[DS_MAXT];                                                              \
+                        float *A[DS_MAXT], scu[DS_MAXT];                                                        \
+                        for (int i = 0; i < un[pu]; i++) {                                                      \
+                            const int t = ut[pu][i];                                                            \
+                            X[i] = bt[t].xn; XQ[i] = bt[t].xnq; XD[i] = bt[t].dxn; A[i] = bt[t].act + (size_t)uk[pu][i] * F; \
+                            scu[i] = ivf[t];                                                                    \
+                        }                                                                                       \
+                        if (pu == nue) pair_act(&l->sh_gu, 0, g, pf0, pf1, T, X, sq ? XQ : NULL, XD, A, scu, l->clamp_s, rp_act); \
+                        else pair_act(&l->gate_up, ue[pu], g, pf0, pf1, un[pu], X, eq ? XQ : NULL, XD, A, scu, l->clamp_e, rp_act); \
+                        pu = -1; } } while (0)
                 for (int x = 0, dyn = 0; x < nit; x = dyn ? xd + (int)__atomic_fetch_add(ctr, 1, __ATOMIC_RELAXED) : x + 1) {
                     if (!dyn && x == xd) {
                         dyn = 1;
@@ -1370,19 +1394,12 @@ static int fwd(const DsModel *m, DsState *s, const int *tok, int T, float *const
                         f0 += k0;
                         if (f0 >= f1) continue;
                     } else if (at < blo || at >= bhi) continue;
-                    {
-                        const float *X[DS_MAXT], *XD[DS_MAXT];
-                        const int8_t *XQ[DS_MAXT];
-                        float *A[DS_MAXT], scu[DS_MAXT];
-                        for (int i = 0; i < un[u]; i++) {
-                            const int t = ut[u][i];
-                            X[i] = bt[t].xn; XQ[i] = bt[t].xnq; XD[i] = bt[t].dxn; A[i] = bt[t].act + (size_t)uk[u][i] * F;
-                            scu[i] = ivf[t];
-                        }
-                        if (u == nue) pair_act(&l->sh_gu, 0, g, f0, f1, T, X, sq ? XQ : NULL, XD, A, scu, l->clamp_s, rp_act);
-                        else pair_act(&l->gate_up, ue[u], g, f0, f1, un[u], X, eq ? XQ : NULL, XD, A, scu, l->clamp_e, rp_act);
-                    }
+                    if (pu == u && f0 == pf1) { pf1 = f1; continue; }
+                    RUN_FLUSH();
+                    pu = u; pf0 = f0; pf1 = f1;
                 }
+                RUN_FLUSH();
+#undef RUN_FLUSH
 #undef ITEM_AT
                 const size_t bo[1] = { OFF(act) };
                 const int *lo_[1] = { flo }, *hi_[1] = { fhi }, ns_[1] = { T * (K + 1) }, st_[1] = { F };

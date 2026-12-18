@@ -62,6 +62,9 @@ extern int ds_pf, ds_pf_iq;
 /* per-thread epoch the caller bumps whenever activation buffers may have changed (every sync):
  * kernels may reuse per-activation preparation within one epoch (0: never) */
 extern __thread unsigned ds_gq_epoch;
+/* end of the caller's contiguous run of rows (NULL: each call's own rows): the int8 kernels'
+ * prefetches stop there instead of at each call's last row */
+extern __thread const void *ds_pf_run;
 void ds_gq_init(void);
 
 /* Dequantise n weights (a block multiple) of type t to fp32, exactly as ggml does. */
