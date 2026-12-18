@@ -212,6 +212,7 @@ int main(int argc, char **argv)
         const double a = ds_now();
         lg = ds_forward(&m, s, nx);
         td += ds_now() - a;
+        if (getenv("DS_STEPT")) fprintf(stderr, "step %d %.3f ms\n", stp + 1, 1e3 * (ds_now() - a));
         if (!lg) { fprintf(stderr, "\nforward failed\n"); return 1; }
         if (lgo) { snprintf(p, sizeof p, "%s.f32.%d", lgo, stp + 1); write_f32(p, lg, (size_t)m.nv); }
     }
